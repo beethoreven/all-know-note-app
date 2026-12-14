@@ -149,7 +149,7 @@ class FakeCloud implements CloudStore {
 
   @override
   Future<CloudFile> upload(String folderId, String name, File file, String mime,
-      {void Function(int sent, int total)? onProgress}) async {
+      {bool patient = false, void Function(int sent, int total)? onProgress}) async {
     _check();
     _uploading++;
     if (_uploading > mostUploadsAtOnce) mostUploadsAtOnce = _uploading;

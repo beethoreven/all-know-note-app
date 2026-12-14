@@ -11,13 +11,14 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         DiagnosticsChannel(applicationContext).register(flutterEngine.dartExecutor.binaryMessenger)
         TextOrderChannel().register(flutterEngine.dartExecutor.binaryMessenger)
-        WorkService.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        WorkService.register(this, flutterEngine.dartExecutor.binaryMessenger)
         video = VideoChannel(this).also { it.register(flutterEngine.dartExecutor.binaryMessenger) }
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         video?.dispose()
         video = null
+        WorkService.stop()
         super.cleanUpFlutterEngine(flutterEngine)
     }
 

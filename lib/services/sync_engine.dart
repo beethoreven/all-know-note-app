@@ -401,7 +401,7 @@ class SyncEngine extends ChangeNotifier {
   // ── Showing files ──────────────────────────────────────────
 
   /// With [retryPause] growing to half a minute, about six minutes without a network.
-  static const _triesForExport = 16;
+  static const _triesForExport = 24;
 
   final Map<String, Future<File?>> _resolving = {};
   final Map<String, ValueNotifier<double?>> _progress = {};

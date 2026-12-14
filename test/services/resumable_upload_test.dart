@@ -124,7 +124,7 @@ void main() {
     dir.deleteSync(recursive: true);
   });
 
-  Future<Map<String, Object?>> send({Duration stall = const Duration(seconds: 5), int piece = mb}) =>
+  Future<Map<String, Object?>> send({Duration stall = const Duration(seconds: 5), int piece = mb, int tries = 12}) =>
       HttpOverrides.runWithHttpOverrides(
           () => ResumableUpload(
                 token: () async => token,
@@ -133,6 +133,7 @@ void main() {
                 stall: stall,
                 answer: stall,
                 pieceSize: piece,
+                triesInVain: tries,
                 pause: (n) async => pauses.add(n),
               ).send(file,
                   metadata: {'name': '檔案.akn', 'parents': ['folder']},
@@ -170,7 +171,7 @@ void main() {
     drive.trouble.addAll([for (var i = 0; i < 30; i++) drive.after(60000)]);
     await send(piece: 4 * mb);
     arrivedOnce();
-    expect(drive.asked, greaterThan(ResumableUpload.triesInVain));
+    expect(drive.asked, greaterThan(12));
     expect(pauses.toSet(), {1}, reason: 'each bit of progress starts the count anew');
   });
 
@@ -238,8 +239,11 @@ void main() {
 
   test('without any network it ends, and says so', () async {
     await drive.server.close(force: true);
-    await expectLater(send(), throwsA(isA<CloudError>().having((e) => e.kind, 'kind', 'network')));
-    expect(pauses, hasLength(ResumableUpload.triesInVain - 1));
+    for (final tries in [12, 24]) {
+      pauses.clear();
+      await expectLater(send(tries: tries), throwsA(isA<CloudError>().having((e) => e.kind, 'kind', 'network')));
+      expect(pauses, hasLength(tries - 1));
+    }
   });
 
   test('a file that can\'t be read is no matter of the network', () async {

@@ -6,6 +6,7 @@ import 'package:all_know_note/app.dart';
 import 'package:all_know_note/data/store.dart';
 import 'package:all_know_note/domain/note.dart';
 import 'package:all_know_note/services/daily_check.dart';
+import 'package:all_know_note/services/drive_store.dart';
 import 'package:all_know_note/services/export_service.dart';
 import 'package:all_know_note/services/sync_engine.dart';
 import 'package:all_know_note/state/providers.dart';
@@ -318,6 +319,52 @@ void main() {
     await settle(tester);
     expect({for (final n in await notesIn(tester, store)) n.title}, {'搬過來的', '第一包', '第三包'});
     expect(Directory(p.join(cache.path, 'file_picker')).existsSync(), isFalse);
+  });
+
+  appTest('an export that fails leaves none of its work files on the phone', (tester) async {
+    GoogleSignInPlatform.instance = FakeGoogle();
+    final cache = Directory.systemTemp.createTempSync('akn_ui_cache_');
+    final paths = PathProviderPlatform.instance;
+    PathProviderPlatform.instance = CacheFolder(cache.path);
+    addTearDown(() {
+      PathProviderPlatform.instance = paths;
+      cache.deleteSync(recursive: true);
+    });
+    List<String> left() => [
+          for (final f in cache.listSync(recursive: true))
+            if (f is File) p.basename(f.path)
+        ];
+    // It breaks off at the very end, when the whole file is there.
+    var there = const <String>[];
+    final cloud = FakeCloud()
+      ..beforeUpload = (_) async {
+        there = left();
+        throw const CloudError('network', '連不上雲端');
+      };
+    await pumpApp(tester, signedIn: true, before: (s) => addNote(s, '一則'), overrides: [
+      syncWith(cloud),
+      exportServiceProvider.overrideWith((ref) => ExportService(
+          store: ref.watch(storeProvider),
+          sync: ref.watch(syncEngineProvider),
+          appVersion: () => '0.1.0',
+          cloud: ({required interactive}) => cloud)),
+    ]);
+    final service =
+        ProviderScope.containerOf(tester.element(find.byType(AllKnowNoteApp)), listen: false).read(exportServiceProvider);
+    await openMenu(tester, '匯入/匯出');
+    await tap(tester, find.widgetWithText(FilledButton, '匯出'));
+    await tap(tester, find.text('全部筆記').last);
+    await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.byType(FilledButton)));
+    var said = false;
+    for (var i = 0; i < 300 && !(said && service.step.value == null); i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+      await tester.pump(const Duration(milliseconds: 50));
+      said = said || find.textContaining('連不上雲端').evaluate().isNotEmpty;
+    }
+    expect(said, isTrue);
+    expect(there, ['export.akn']);
+    expect(left(), isEmpty);
+    await settle(tester);
   });
 
   for (final (page, name, settings, shows) in [

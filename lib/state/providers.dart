@@ -116,7 +116,7 @@ final syncEngineProvider = Provider<SyncEngine>((ref) {
     auth: auth,
     cloud: ({required interactive}) => GoogleDriveStore(auth, interactive: interactive),
     onWifi: Network.onWifi,
-    onLongWork: (text) => ref.read(workNoticeProvider).say('sync', text),
+    onLongWork: (text) => ref.read(workNoticeProvider).say(WorkNotice.sync, text),
   );
   // What was held back for Wi‑Fi goes up as soon as the phone is on it, not at the next pass
   // something else happens to start.

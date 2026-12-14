@@ -145,22 +145,27 @@ void main() {
     expect(said, containsAllInOrder(['正在加密，請勿關閉 App（100%）', '正在存到雲端硬碟，請勿關閉 App（100%）', null]));
   });
 
-  test('the phone is told about it from the start to the end, not more than once a second', () async {
+  test('the phone is told about it from the start to the end, the last word included', () async {
     final told = <(String, String?)>[];
-    var clock = DateTime(2026);
-    final notice = WorkNotice(call: (method, text) async => told.add((method, text)), clock: () => clock);
+    Future<void> moment() => Future<void>.delayed(const Duration(milliseconds: 60));
+    final notice = WorkNotice(
+        call: (method, text) async => told.add((method, text)), gap: const Duration(milliseconds: 20));
     final s = ExportService(
         store: a.store, sync: a.sync, appVersion: () => '0.1.0', cloud: ({required interactive}) => cloud, notice: notice);
     s.begin('正在匯出');
     s.update('太快了');
-    clock = clock.add(const Duration(seconds: 2));
     s.update('下一步');
-    // Something else runs at the same time: the notification goes with the last of them.
-    notice.say('sync', '上傳');
+    await moment();
+    // Something else runs at the same time: the notification goes with the last of them, and nobody is
+    // asked for the sync.
+    notice.say(WorkNotice.sync, '上傳');
     s.end();
-    notice.say('sync', null);
-    await Future<void>.delayed(Duration.zero);
-    expect(told, [('show', '正在匯出'), ('update', '下一步'), ('update', '上傳'), ('stop', null)]);
+    await moment();
+    s.update('已經結束');
+    notice.say(WorkNotice.sync, '趕不上');
+    notice.say(WorkNotice.sync, null);
+    await moment();
+    expect(told, [('ask', null), ('show', '正在匯出'), ('update', '下一步'), ('update', '上傳'), ('stop', null)]);
   });
 
   test('what is in the trash stays out', () async {

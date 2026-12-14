@@ -64,8 +64,9 @@ abstract class CloudStore {
   /// 使用者看得到的資料夾(沒有就建立),例如 ['全知筆記', '圖片']。
   Future<String> folder(List<String> path);
 
+  /// [patient]:連不上時撐久一點(約 10 分鐘)才放棄,給失敗就要整份重來的匯出檔用;同步下一輪會自己再試。
   Future<CloudFile> upload(String folderId, String name, File file, String mime,
-      {void Function(int sent, int total)? onProgress});
+      {bool patient = false, void Function(int sent, int total)? onProgress});
 
   /// 下載到檔案(邊收邊寫,匯出檔可能有幾百 MB,不能整份放進記憶體)。
   /// [onProgress]:已收到的位元組數與總數(雲端沒有回報大小時總數是 null)。
@@ -258,13 +259,14 @@ class GoogleDriveStore implements CloudStore {
 
   @override
   Future<CloudFile> upload(String folderId, String name, File file, String mime,
-      {void Function(int sent, int total)? onProgress}) async {
+      {bool patient = false, void Function(int sent, int total)? onProgress}) async {
     final length = await file.length();
     if (length > _resumableFrom) {
       final made = await ResumableUpload(
         token: () => auth.driveAccessToken(interactive: interactive),
         tokenRefused: auth.dropDriveToken,
         errorFor: _errorFor,
+        triesInVain: patient ? 24 : 12,
       ).send(file,
           metadata: {'name': name, 'parents': [folderId]}, mime: mime, fields: _fields, onProgress: onProgress);
       return _file(drive.File.fromJson(made));

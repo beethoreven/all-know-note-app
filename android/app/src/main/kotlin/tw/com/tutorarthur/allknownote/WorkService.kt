@@ -1,5 +1,7 @@
 package tw.com.tutorarthur.allknownote
 
+import android.Manifest
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,9 +9,12 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 
@@ -24,8 +29,15 @@ class WorkService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val note = notice(this, intent?.getStringExtra(TEXT) ?: "")
-        startForeground(ID, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        try {
+            startForeground(ID, notice(this, intent?.getStringExtra(TEXT) ?: ""), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } catch (e: Exception) {
+            // Today's six hours are used up, say: the work goes on for as long as the phone lets it. Not
+            // caught, this would close the app.
+            Log.w("AllKnowNote", "work service refused: ${e.javaClass.simpleName}")
+            stopSelf()
+            return START_NOT_STICKY
+        }
         here = this
         if (!wanted) {
             stopSelf()
@@ -57,6 +69,7 @@ class WorkService : Service() {
         private const val ID = 0x7ffffff0
         private const val CHANNEL = "work"
         private const val TEXT = "text"
+        private const val ASK_REQUEST = 7301
         private const val LONGEST_MS = 6 * 60 * 60 * 1000L
 
         // ★ Android closes an app whose service was asked to start and is stopped before it came to the
@@ -85,21 +98,37 @@ class WorkService : Service() {
                 .build()
         }
 
-        fun register(context: Context, messenger: BinaryMessenger) {
+        /**
+         * The work is over, or went with the engine that did it: without this the service would hold the phone
+         * awake for hours for nothing.
+         */
+        fun stop() {
+            wanted = false
+            here?.stopSelf()
+        }
+
+        /** Android itself stops asking once the user has said no twice. */
+        private fun ask(activity: Activity) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+            val permission = Manifest.permission.POST_NOTIFICATIONS
+            if (activity.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) return
+            activity.requestPermissions(arrayOf(permission), ASK_REQUEST)
+        }
+
+        fun register(activity: Activity, messenger: BinaryMessenger) {
+            val context = activity.applicationContext
             MethodChannel(messenger, "tw.com.tutorarthur.allknownote/work").setMethodCallHandler { call, result ->
                 val service = Intent(context, WorkService::class.java)
                 try {
                     when (call.method) {
+                        "ask" -> ask(activity)
                         "show" -> {
                             context.startForegroundService(service.putExtra(TEXT, call.arguments as String))
                             wanted = true
                         }
                         "update" -> if (here != null) context.getSystemService(NotificationManager::class.java)
                             .notify(ID, notice(context, call.arguments as String))
-                        "stop" -> {
-                            wanted = false
-                            here?.stopSelf()
-                        }
+                        "stop" -> stop()
                         else -> return@setMethodCallHandler result.notImplemented()
                     }
                     result.success(null)

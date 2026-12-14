@@ -242,7 +242,7 @@ class ExportService {
         plain: zipFile, out: out, header: header, key: key.bytes, onProgress: _percent('正在加密'));
     await zipFile.delete();
     final folderId = await drive.folder(folder);
-    await drive.upload(folderId, name, out, 'application/octet-stream', onProgress: _percent('正在存到雲端硬碟'));
+    await drive.upload(folderId, name, out, 'application/octet-stream', patient: true, onProgress: _percent('正在存到雲端硬碟'));
     await out.delete();
     AppLog.info('export.done', {'notes': notes.length, 'missing': missing});
     return (name: name, missing: missing);

@@ -59,7 +59,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     setState(() => _busy = true);
     if (working != null) say(working, const Duration(hours: 1));
     final awake = ref.read(screenAwakeProvider);
-    if (working != null) unawaited(awake.hold('switch', true));
+    final notice = ref.read(workNoticeProvider);
+    if (working != null) {
+      unawaited(awake.hold('switch', true));
+      notice.say('switch', working);
+    }
     try {
       final result = await action();
       if (result != null) {
@@ -76,6 +80,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       say('沒有成功：$e', const Duration(seconds: 2));
     } finally {
       unawaited(awake.hold('switch', false));
+      notice.say('switch', null);
       if (mounted) setState(() => _busy = false);
     }
   }

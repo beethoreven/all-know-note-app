@@ -22,6 +22,7 @@ class ResumableUpload {
       this.stall = const Duration(seconds: 60),
       this.answer = const Duration(minutes: 3),
       this.pieceSize = 32 * 1024 * 1024,
+      this.triesInVain = 12,
       this.pause = _pause});
 
   /// An access token; asked for with every request, since a large file outlives one.
@@ -45,7 +46,7 @@ class ResumableUpload {
 
   final Future<void> Function(int failures) pause;
 
-  static const triesInVain = 12;
+  final int triesInVain;
 
   static const _endpoint = 'https://www.googleapis.com/upload/drive/v3/files';
 
