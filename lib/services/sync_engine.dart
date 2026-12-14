@@ -320,7 +320,7 @@ class SyncEngine extends ChangeNotifier {
           await _endCached();
         }
         if (await mediaOn) await _uploadMedia(cloud, free: !await _switchingOff());
-        if (complete) await _reconcile(cloud);
+        if (complete) await _reconcile(cloud, now: interactive);
         state = SyncState.ok;
         lastError = null;
         _retries = 0;

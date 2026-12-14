@@ -651,6 +651,23 @@ void main() {
       expect(cloud.files.values.any((f) => f.name == image.name), isTrue, reason: 'not deleted for good');
     });
 
+    test('once a day by itself, at once when the user syncs by hand; what protects the files stays', () async {
+      cloud.trashed.add(cloudFile(image).id); // By the user, in the Drive.
+      await b.sync.syncNow();
+      expect(cloud.trashed, isNotEmpty, reason: 'compared today already');
+      await b.sync.syncNow(interactive: true);
+      expect(cloud.trashed, isEmpty);
+
+      await b.store.deleteForGood([n.id]);
+      await b.sync.syncNow(interactive: true);
+      expect(cloud.trashed, isEmpty, reason: 'uploaded less than a week ago');
+      await cloudOlder();
+      await b.sync.syncNow();
+      expect(cloud.trashed, isEmpty);
+      await b.sync.syncNow(interactive: true);
+      expect(cloud.trashed, {cloudFile(image).id});
+    });
+
     test('a file uploaded lately waits: its note may not have arrived', () async {
       await b.store.deleteForGood([n.id]);
       await nextDay();

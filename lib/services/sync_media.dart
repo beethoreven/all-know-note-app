@@ -228,9 +228,11 @@ extension SyncMedia on SyncEngine {
   ///
   /// The trash, conflict copies and drafts count as using. Files that aren't a note's (exports, anything
   /// the user put there) are left alone.
-  Future<void> _reconcile(CloudStore cloud) async {
+  ///
+  /// [now]: the user asked for it, so also when today's is done already. Everything else stays as it is.
+  Future<void> _reconcile(CloudStore cloud, {required bool now}) async {
     final today = '${TimeRules.today()}';
-    if (await store.getSetting(SyncKeys.reconciledDay) == today) return;
+    if (!now && await store.getSetting(SyncKeys.reconciledDay) == today) return;
     if (await store.anyUnknown()) {
       AppLog.info('sync.reconcile_skipped');
       return;
