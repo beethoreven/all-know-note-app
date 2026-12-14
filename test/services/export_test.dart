@@ -165,7 +165,7 @@ void main() {
     notice.say(WorkNotice.sync, '趕不上');
     notice.say(WorkNotice.sync, null);
     await moment();
-    expect(told, [('ask', null), ('show', '正在匯出'), ('update', '下一步'), ('show', '上傳'), ('stop', null)]);
+    expect(told, [('ask', null), ('show', '正在匯出'), ('update', '下一步'), ('show', '上傳'), ('update', '上傳'), ('stop', null)]);
   });
 
   test('a moment without a network between the encryption and the upload doesn\'t cost the export', () async {
