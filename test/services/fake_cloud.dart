@@ -148,7 +148,8 @@ class FakeCloud implements CloudStore {
   int _uploading = 0;
 
   @override
-  Future<CloudFile> upload(String folderId, String name, Stream<List<int>> data, int length, String mime) async {
+  Future<CloudFile> upload(String folderId, String name, File file, String mime,
+      {void Function(int sent, int total)? onProgress}) async {
     _check();
     _uploading++;
     if (_uploading > mostUploadsAtOnce) mostUploadsAtOnce = _uploading;
@@ -158,8 +159,9 @@ class FakeCloud implements CloudStore {
       _uploading--;
     }
     final bytes = <int>[];
-    await for (final chunk in data) {
+    await for (final chunk in file.openRead()) {
       bytes.addAll(chunk);
+      onProgress?.call(bytes.length, await file.length());
     }
     if (corruptUploads && bytes.isNotEmpty) bytes[bytes.length - 1] ^= 1;
     final id = _id();

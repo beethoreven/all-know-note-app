@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -15,6 +16,7 @@ import '../domain/note.dart';
 import 'drive_store.dart';
 import 'export_crypto.dart';
 import 'export_keys.dart';
+import 'screen_awake.dart';
 import 'sync_engine.dart';
 
 class ExportProblem implements Exception {
@@ -72,11 +74,14 @@ class ImportResult {
 /// - Import also takes that zip unencrypted (a transfer package), made on a computer to bring notes from
 ///   another app. The app never writes one, so an export never leaves the phone readable.
 class ExportService {
-  ExportService({required this.store, required this.sync, required this.appVersion, required this.cloud});
+  ExportService({required this.store, required this.sync, required this.appVersion, required this.cloud, this.awake});
 
   final Store store;
   final SyncEngine sync;
   final String Function() appVersion;
+
+  /// Keeps the screen on while an export or import runs: many phones pause the app when it goes off.
+  final ScreenAwake? awake;
   final CloudStore Function({required bool interactive}) cloud;
 
   static const folder = [SyncEngine.rootFolder];
@@ -94,6 +99,7 @@ class ExportService {
   bool begin(String label) {
     if (step.value != null) return false;
     step.value = label;
+    unawaited(awake?.hold('transfer', true));
     return true;
   }
 
@@ -101,7 +107,21 @@ class ExportService {
     if (step.value != null) step.value = label;
   }
 
-  void end() => step.value = null;
+  void end() {
+    step.value = null;
+    unawaited(awake?.hold('transfer', false));
+  }
+
+  /// Shows [what] with how much of it is done, once per percent.
+  void Function(int done, int total) _percent(String what) {
+    var shown = -1;
+    return (done, total) {
+      final p = total == 0 ? 100 : done * 100 ~/ total;
+      if (p == shown) return;
+      shown = p;
+      update('$what，請勿關閉 App（$p%）');
+    };
+  }
 
   // ── Export ─────────────────────────────────────────────────
 
@@ -183,7 +203,7 @@ class ExportService {
       encoder.addArchiveFile(ArchiveFile('data.json', json.length, json));
       final files = _files(notes).values.toList();
       for (final (i, f) in files.indexed) {
-        if (i % 10 == 0) update('正在匯出，請勿關閉 App（${i + 1}／${files.length} 個圖片與影片）');
+        update('正在匯出，請勿關閉 App（${i + 1}／${files.length} 個圖片與影片）');
         // Stored, not compressed again: they all are already.
         final got = await sync.withFile(
             f, tmpDir, (file) => encoder.addFile(file, '${f.kind.folder}/${f.name}', ZipFileEncoder.store));
@@ -201,7 +221,6 @@ class ExportService {
     } finally {
       await encoder.close();
     }
-    update('正在加密並存到雲端硬碟，請勿關閉 App');
     final name = fileName(TimeRules.now().toLocal(), notebook: notebookName);
     final out = File(p.join(tmpDir.path, 'export.akn'));
     final header = AknHeader(
@@ -211,10 +230,11 @@ class ExportService {
       keyId: key.id,
       noncePrefix: base64.encode(AknCrypto.randomBytes(8)),
     );
-    await AknCrypto.encryptFile(plain: zipFile, out: out, header: header, key: key.bytes);
+    await AknCrypto.encryptFile(
+        plain: zipFile, out: out, header: header, key: key.bytes, onProgress: _percent('正在加密'));
     await zipFile.delete();
     final folderId = await drive.folder(folder);
-    await drive.upload(folderId, name, out.openRead(), await out.length(), 'application/octet-stream');
+    await drive.upload(folderId, name, out, 'application/octet-stream', onProgress: _percent('正在存到雲端硬碟'));
     await out.delete();
     AppLog.info('export.done', {'notes': notes.length, 'missing': missing});
     return (name: name, missing: missing);

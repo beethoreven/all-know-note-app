@@ -8,6 +8,7 @@ import 'package:http/io_client.dart';
 
 import '../core/log.dart';
 import 'auth_service.dart';
+import 'resumable_upload.dart';
 
 /// 雲端檔案的基本資料。
 class CloudFile {
@@ -63,7 +64,8 @@ abstract class CloudStore {
   /// 使用者看得到的資料夾(沒有就建立),例如 ['全知筆記', '圖片']。
   Future<String> folder(List<String> path);
 
-  Future<CloudFile> upload(String folderId, String name, Stream<List<int>> data, int length, String mime);
+  Future<CloudFile> upload(String folderId, String name, File file, String mime,
+      {void Function(int sent, int total)? onProgress});
 
   /// 下載到檔案(邊收邊寫,匯出檔可能有幾百 MB,不能整份放進記憶體)。
   /// [onProgress]:已收到的位元組數與總數(雲端沒有回報大小時總數是 null)。
@@ -97,19 +99,24 @@ class GoogleDriveStore implements CloudStore {
   static const _fields = 'id,name,size,md5Checksum,createdTime,trashed,appProperties';
   final Map<String, String> _folderCache = {};
 
-  /// 一般操作(列表、讀寫小檔)的時間上限;上傳、下載大檔另外給長一點
+  /// 一般操作(列表、讀寫小檔)的時間上限;大檔只看有沒有在動
   /// (同步一次只跑一個,一個沒有上限的請求卡住,之後的同步就全部排在它後面)。
   static const _normalTimeout = Duration(seconds: 60);
-  static const _transferTimeout = Duration(minutes: 30);
+  static const _smallUploadTimeout = Duration(minutes: 10);
 
-  /// How much of a large file goes up in one request. Each piece waits for Drive's answer before
-  /// the next one starts, so with the library's 1 MB a video spends most of its upload waiting,
-  /// worst on a mobile network. A piece is held in memory while it is sent. Drive wants a multiple
-  /// of 256 KB.
-  static const uploadChunkSize = 8 * 1024 * 1024;
+  /// Larger files go up in a way that can be taken up again (ResumableUpload).
+  static const _resumableFrom = 5 * 1024 * 1024;
+
+  static CloudError _errorFor(int status, String? reason) {
+    AppLog.warn('drive.error', {'status': status, 'reason': reason});
+    if (status == 404) return const CloudError('not_found', '雲端硬碟上找不到這個檔案');
+    if (reason == 'storageQuotaExceeded') return const CloudError('storage_full', '你的 Google 雲端硬碟空間不足');
+    if (status == 401 || status == 403) return const CloudError('unauthorized', '雲端硬碟的權限不足，請重新登入');
+    return CloudError('other', '雲端硬碟回應錯誤（$status）');
+  }
 
   Future<T> _call<T>(Future<T> Function(drive.DriveApi api) action,
-      {bool retried = false, Duration timeout = _normalTimeout}) async {
+      {bool retried = false, Duration? timeout = _normalTimeout}) async {
     // 不跳授權畫面時,拿權杖也要有時間上限(系統沒有回應時不要讓呼叫的人一直等);
     // 要跳畫面時是等使用者操作,不設上限。
     final tokenRequest = auth.driveAccessToken(interactive: interactive);
@@ -124,18 +131,15 @@ class GoogleDriveStore implements CloudStore {
       closeUnderlyingClient: true,
     );
     try {
-      return await action(drive.DriveApi(client)).timeout(timeout);
+      final doing = action(drive.DriveApi(client));
+      return await (timeout == null ? doing : doing.timeout(timeout));
     } on drive.DetailedApiRequestError catch (e) {
       if (e.status == 401 && !retried) {
         await auth.dropDriveToken(token);
         return _call(action, retried: true, timeout: timeout);
       }
       final reason = e.errors.isNotEmpty ? e.errors.first.reason : null;
-      AppLog.warn('drive.error', {'status': e.status, 'reason': reason});
-      if (e.status == 404) throw const CloudError('not_found', '雲端硬碟上找不到這個檔案');
-      if (reason == 'storageQuotaExceeded') throw const CloudError('storage_full', '你的 Google 雲端硬碟空間不足');
-      if (e.status == 401 || e.status == 403) throw const CloudError('unauthorized', '雲端硬碟的權限不足，請重新登入');
-      throw CloudError('other', '雲端硬碟回應錯誤（${e.status}）');
+      throw _errorFor(e.status ?? 0, reason);
     } on CloudError {
       rethrow;
     } on FileSystemException {
@@ -249,26 +253,39 @@ class GoogleDriveStore implements CloudStore {
   }
 
   @override
-  Future<CloudFile> upload(String folderId, String name, Stream<List<int>> data, int length, String mime) =>
-      _call((api) async => _file(await api.files.create(
-            drive.File(name: name, parents: [folderId]),
-            uploadMedia: drive.Media(data, length, contentType: mime),
-            uploadOptions: length > 5 * 1024 * 1024
-                ? drive.ResumableUploadOptions(chunkSize: uploadChunkSize)
-                : drive.UploadOptions.defaultOptions,
-            $fields: _fields,
-          )), timeout: _transferTimeout);
+  Future<CloudFile> upload(String folderId, String name, File file, String mime,
+      {void Function(int sent, int total)? onProgress}) async {
+    final length = await file.length();
+    if (length > _resumableFrom) {
+      final made = await ResumableUpload(
+        token: () => auth.driveAccessToken(interactive: interactive),
+        tokenRefused: auth.dropDriveToken,
+        errorFor: _errorFor,
+      ).send(file,
+          metadata: {'name': name, 'parents': [folderId]}, mime: mime, fields: _fields, onProgress: onProgress);
+      return _file(drive.File.fromJson(made));
+    }
+    return _call((api) async => _file(await api.files.create(
+          drive.File(name: name, parents: [folderId]),
+          uploadMedia: drive.Media(file.openRead(), length, contentType: mime),
+          $fields: _fields,
+        )), timeout: _smallUploadTimeout);
+  }
 
   @override
   Future<void> downloadToFile(String fileId, File target, {void Function(int received, int? total)? onProgress}) =>
       _call((api) async {
-        final media = await api.files.get(fileId, downloadOptions: drive.DownloadOptions.fullMedia) as drive.Media;
+        // No limit on the whole, for the reason given at ResumableUpload: only on standing still.
+        final media = await api.files
+            .get(fileId, downloadOptions: drive.DownloadOptions.fullMedia)
+            .timeout(_normalTimeout) as drive.Media;
+        final data = media.stream.timeout(_normalTimeout);
         final sink = target.openWrite();
         var received = 0;
         try {
           await sink.addStream(onProgress == null
-              ? media.stream
-              : media.stream.map((chunk) {
+              ? data
+              : data.map((chunk) {
                   received += chunk.length;
                   onProgress(received, media.length);
                   return chunk;
@@ -276,7 +293,7 @@ class GoogleDriveStore implements CloudStore {
         } finally {
           await sink.close();
         }
-      }, timeout: _transferTimeout);
+      }, timeout: null);
 
   @override
   Future<CloudFile?> metadata(String fileId) async {

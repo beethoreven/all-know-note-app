@@ -58,6 +58,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       ..showSnackBar(SnackBar(content: Text(text), duration: duration));
     setState(() => _busy = true);
     if (working != null) say(working, const Duration(hours: 1));
+    final awake = ref.read(screenAwakeProvider);
+    if (working != null) unawaited(awake.hold('switch', true));
     try {
       final result = await action();
       if (result != null) {
@@ -73,6 +75,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     } catch (e) {
       say('沒有成功：$e', const Duration(seconds: 2));
     } finally {
+      unawaited(awake.hold('switch', false));
       if (mounted) setState(() => _busy = false);
     }
   }

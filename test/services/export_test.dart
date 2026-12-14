@@ -6,6 +6,7 @@ import 'package:all_know_note/data/store.dart';
 import 'package:all_know_note/domain/note.dart';
 import 'package:all_know_note/services/drive_store.dart';
 import 'package:all_know_note/services/export_service.dart';
+import 'package:all_know_note/services/screen_awake.dart';
 import 'package:all_know_note/services/sync_engine.dart';
 import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
@@ -122,6 +123,25 @@ void main() {
     expect(await b.store.getSetting(Keys.userName), '小明');
     expect({for (final f in b.files) if (f.startsWith('files/')) f.substring(6)}, sampleFiles.keys.toSet());
     expect(tmp(a).listSync(), isEmpty, reason: 'nothing of the work stays on the phone');
+  });
+
+  test('it says how far it is, and the screen stays on until it is over', () async {
+    final screen = <bool>[];
+    final awake = ScreenAwake((on) async => screen.add(on));
+    final s = ExportService(
+        store: a.store, sync: a.sync, appVersion: () => '0.1.0', cloud: ({required interactive}) => cloud, awake: awake);
+    await a.write('x');
+    final said = <String?>[];
+    s.step.addListener(() => said.add(s.step.value));
+    expect(s.begin('正在匯出'), isTrue);
+    // A video that is played meanwhile doesn't switch the screen back by ending first.
+    await awake.hold('video', true);
+    await awake.hold('video', false);
+    await s.export(tmp(a));
+    expect(screen, [true]);
+    s.end();
+    expect(screen, [true, false]);
+    expect(said, containsAllInOrder(['正在加密，請勿關閉 App（100%）', '正在存到雲端硬碟，請勿關閉 App（100%）', null]));
   });
 
   test('what is in the trash stays out', () async {

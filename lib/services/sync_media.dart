@@ -115,8 +115,7 @@ extension SyncMedia on SyncEngine {
     heldForWifi = hold ? toUpload.length : 0;
     if (toUpload.isEmpty || hold) return;
     // Several small ones at a time: one after another most of the time goes to waiting for Drive's
-    // answers. The others alone: each one in flight holds a piece of it in memory
-    // (DriveStore.uploadChunkSize).
+    // answers. The others alone: they fill the connection by themselves.
     var up = 0;
     for (final small in [true, false]) {
       final batch = [for (final f in toUpload) if ((f.kind == MediaKind.image) == small) f];
@@ -147,7 +146,7 @@ extension SyncMedia on SyncEngine {
       return false;
     }
     final folder = await cloud.folder(SyncEngine.folderOf(f.kind));
-    final uploaded = await cloud.upload(folder, f.name, file.openRead(), await file.length(), f.mime);
+    final uploaded = await cloud.upload(folder, f.name, file, f.mime);
     if (uploaded.trashed) {
       // The folder went to the trash while this pass was running, and everything put into it with it.
       // The pass ends here; the next one looks for the folder again and makes a new one.
@@ -448,7 +447,9 @@ extension SyncMedia on SyncEngine {
     for (var n = 1;; n++) {
       try {
         final got = await _get(_cloud(interactive: false), f, target,
-            limit: f.kind == MediaKind.image ? imageLimit : fileLimit, onProgress: onProgress);
+            // For an export nobody sits in front of one file: as long as it moves it may take its time.
+            limit: tries > 1 ? null : (f.kind == MediaKind.image ? imageLimit : fileLimit),
+            onProgress: onProgress);
         return got ? Fetched.ok : Fetched.gone;
       } on NotSignedIn {
         return Fetched.signedOut;

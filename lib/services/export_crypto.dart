@@ -62,7 +62,8 @@ abstract final class AknCrypto {
   static List<int> _aad(Uint8List header, bool last) => [...header, last ? 1 : 0];
 
   /// 加密 plain(zip)寫成 .akn。
-  static Future<void> encryptFile({required File plain, required File out, required AknHeader header, required List<int> key}) async {
+  static Future<void> encryptFile({required File plain, required File out, required AknHeader header, required List<int> key,
+      void Function(int done, int total)? onProgress}) async {
     final secret = SecretKey(key);
     final headerBytes = buildHeader(header);
     final prefix = base64.decode(header.noncePrefix);
@@ -82,6 +83,9 @@ abstract final class AknCrypto {
           ..add(box.cipherText)
           ..add(box.mac.bytes);
         index++;
+        onProgress?.call(offset, total);
+        // What is encrypted goes to the file before more is read: a large export would pile up in memory.
+        await sink.flush();
         if (last) break;
       } while (true);
       await sink.flush();

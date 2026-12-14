@@ -8,7 +8,7 @@ import '../../services/sync_engine.dart';
 import '../../state/providers.dart';
 
 final mediaSourceProvider = Provider<MediaSource>((ref) => MediaSource.of(ref.watch(syncEngineProvider),
-    keepScreenOn: (on) => ref.read(videoServiceProvider).platform.keepScreenOn(on)));
+    keepScreenOn: (on) => ref.read(screenAwakeProvider).hold('video', on)));
 
 /// Where the note body gets its files.
 class MediaSource {
