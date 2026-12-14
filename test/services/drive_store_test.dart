@@ -35,6 +35,9 @@ void main() {
   /// The requests that arrived.
   final asked = <HttpRequest>[];
 
+  /// What was sent to change a file.
+  final changes = <Object?>[];
+
   /// What Drive has, by id, as it would answer with every field.
   const files = {
     'old': {'id': 'old', 'name': 'a.jpg', 'size': '3', 'md5Checksum': 'abc', 'trashed': true},
@@ -48,9 +51,11 @@ void main() {
     await auth.init();
     drive = GoogleDriveStore(auth, interactive: false);
     asked.clear();
+    changes.clear();
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((request) async {
       asked.add(request);
+      if (request.method == 'PATCH') changes.add(jsonDecode(await utf8.decodeStream(request)));
       final response = request.response..headers.contentType = ContentType.json;
       if (request.uri.path == '/drive/v3/files') {
         // Every file of that name, whatever the question says about the trash.
@@ -128,6 +133,16 @@ void main() {
     // A folder that isn't there: the file can't be written, as on a full phone.
     await expectLater(local(() => drive.downloadToFile('kept', File('${dir.path}/none/a.jpg'))),
         throwsA(isA<FileSystemException>()));
+  });
+
+  test('into the trash with a mark on the file, and out of it without', () async {
+    await local(() => drive.setTrashed('kept', true));
+    await local(() => drive.setTrashed('kept', false));
+    expect(changes, [
+      {'trashed': true, 'appProperties': {'akn_cleared': '1'}},
+      {'trashed': false, 'appProperties': {'akn_cleared': null}},
+    ]);
+    await local(() => drive.setTrashed('never-there', true));
   });
 
   test('an unreachable Drive is an error too', () async {

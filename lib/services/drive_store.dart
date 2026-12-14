@@ -82,11 +82,15 @@ abstract class CloudStore {
   Future<List<CloudFile>> listFiles();
 
   /// 丟進使用者雲端硬碟的垃圾桶,或從垃圾桶還原。已經不在了就什麼都不做。
+  /// 丟的時候在檔案上記下 [clearedMark],每一支手機都看得到;還原時拿掉。
   Future<void> setTrashed(String fileId, bool trashed);
 
   /// 永久刪除。只用在剛上傳就發現不對的檔案與匯出失敗的半成品;筆記的檔案一律用 [setTrashed]。
   Future<void> delete(String fileId);
 }
+
+/// The property on a file that the app has put into the trash once (SyncMedia._reconcile).
+const clearedMark = 'akn_cleared';
 
 class GoogleDriveStore implements CloudStore {
   GoogleDriveStore(this.auth, {required this.interactive});
@@ -341,7 +345,11 @@ class GoogleDriveStore implements CloudStore {
   @override
   Future<void> setTrashed(String fileId, bool trashed) async {
     try {
-      await _call((api) => api.files.update(drive.File(trashed: trashed), fileId, $fields: 'id'));
+      await _call((api) => api.files.update(
+          // null takes the property away.
+          drive.File(trashed: trashed, appProperties: {clearedMark: trashed ? '1' : null}),
+          fileId,
+          $fields: 'id'));
     } on CloudError catch (e) {
       if (e.kind != 'not_found') rethrow;
     }

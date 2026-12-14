@@ -221,6 +221,7 @@ class FakeCloud implements CloudStore {
     _check();
     if (refuses[fileId] case final kind?) throw CloudError(kind, 'refused');
     on ? trashed.add(fileId) : trashed.remove(fileId);
+    on ? files[fileId]?.props[clearedMark] = '1' : files[fileId]?.props.remove(clearedMark);
   }
 
   @override

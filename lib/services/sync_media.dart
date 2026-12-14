@@ -222,7 +222,8 @@ extension SyncMedia on SyncEngine {
   /// what the notes use, whichever phone uploaded them.
   ///
   /// - Not used, and there for [Timing.cloudUnusedKeep]: into Drive's trash, where it can still be got
-  ///   back for 30 days. A newer one may belong to a note another phone hasn't sent yet.
+  ///   back for 30 days. A newer one may belong to a note another phone hasn't sent yet. Only once: one that
+  ///   the user took out of the trash is left to them.
   /// - Used, but in the trash: taken out again.
   /// - Used, and nowhere in the cloud: uploads again when this phone has it.
   ///
@@ -248,12 +249,18 @@ extension SyncMedia on SyncEngine {
     for (final MapEntry(key: id, value: f) in live.entries) {
       if (used.notes.containsKey(id) || used.drafts.containsKey(id)) continue;
       if (f.createdAt == null || f.createdAt!.isAfter(before)) continue;
+      // Cleared before and here all the same: the user took it out of the trash, and means to keep it.
+      if (f.props.containsKey(clearedMark)) continue;
       await cloud.setTrashed(f.id, true);
       if ((await store.mediaRow(id))?.hasLocal == false) await store.deleteMediaRow(id);
       cleared++;
     }
     for (final f in used.notes.values) {
-      if (live.containsKey(f.id)) continue;
+      if (live[f.id] case final there?) {
+        // In use again: once nothing uses it any more it is to go like any other.
+        if (there.props.containsKey(clearedMark)) await cloud.setTrashed(there.id, false);
+        continue;
+      }
       if (trashed[f.id] case final there?) {
         await cloud.setTrashed(there.id, false);
         if ((await cloud.metadata(there.id))?.trashed ?? false) {

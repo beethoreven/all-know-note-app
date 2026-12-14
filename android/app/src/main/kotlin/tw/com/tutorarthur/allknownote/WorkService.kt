@@ -26,6 +26,11 @@ class WorkService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val note = notice(this, intent?.getStringExtra(TEXT) ?: "")
         startForeground(ID, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        here = this
+        if (!wanted) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (lock == null) {
             // The screen may go off meanwhile, and the processor with it.
             lock = getSystemService(PowerManager::class.java)
@@ -44,6 +49,7 @@ class WorkService : Service() {
     override fun onDestroy() {
         lock?.let { if (it.isHeld) it.release() }
         lock = null
+        here = null
         super.onDestroy()
     }
 
@@ -52,6 +58,12 @@ class WorkService : Service() {
         private const val CHANNEL = "work"
         private const val TEXT = "text"
         private const val LONGEST_MS = 6 * 60 * 60 * 1000L
+
+        // ★ Android closes an app whose service was asked to start and is stopped before it came to the
+        //   front. So work that is over at once doesn't stop the service: it finds out by itself. Both are
+        //   used on the main thread only.
+        private var wanted = false
+        private var here: WorkService? = null
 
         private fun notice(context: Context, text: String): Notification {
             val manager = context.getSystemService(NotificationManager::class.java)
@@ -78,12 +90,15 @@ class WorkService : Service() {
                 val service = Intent(context, WorkService::class.java)
                 try {
                     when (call.method) {
-                        "show" -> context.startForegroundService(service.putExtra(TEXT, call.arguments as String))
-                        "update" -> context.getSystemService(NotificationManager::class.java)
+                        "show" -> {
+                            context.startForegroundService(service.putExtra(TEXT, call.arguments as String))
+                            wanted = true
+                        }
+                        "update" -> if (here != null) context.getSystemService(NotificationManager::class.java)
                             .notify(ID, notice(context, call.arguments as String))
                         "stop" -> {
-                            context.stopService(service)
-                            context.getSystemService(NotificationManager::class.java).cancel(ID)
+                            wanted = false
+                            here?.stopSelf()
                         }
                         else -> return@setMethodCallHandler result.notImplemented()
                     }

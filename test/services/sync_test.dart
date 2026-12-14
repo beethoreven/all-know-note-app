@@ -668,6 +668,23 @@ void main() {
       expect(cloud.trashed, {cloudFile(image).id});
     });
 
+    test('what the user takes out of the trash is left alone, by every phone, until a note used it again', () async {
+      await b.store.deleteForGood([n.id]);
+      await cloudOlder();
+      await b.sync.syncNow(interactive: true);
+      expect(cloud.trashed, {cloudFile(image).id});
+      cloud.trashed.clear(); // By the user, in the Drive.
+      for (final phone in [a, b]) {
+        await phone.sync.syncNow(interactive: true);
+        expect(cloud.trashed, isEmpty);
+      }
+      final again = await a.write('又用到', bodyOf([embed(image)]));
+      await a.sync.syncNow(interactive: true);
+      await a.store.deleteForGood([again.id]);
+      await a.sync.syncNow(interactive: true);
+      expect(cloud.trashed, {cloudFile(image).id});
+    });
+
     test('a file uploaded lately waits: its note may not have arrived', () async {
       await b.store.deleteForGood([n.id]);
       await nextDay();
