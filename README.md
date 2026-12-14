@@ -104,7 +104,7 @@ Google 登入的用戶端 ID 與後端網址寫在 `lib/core/env.dart`，也可�
 
 ### 打包正式版
 
-1. 第一次要先產生簽章金鑰。程式會問密碼，並寫好 `android/key.properties`（不進版控）。金鑰的資料夾要備份：遺失就不能再更新已經安裝的 App。
+1. 第一次要先產生簽章金鑰。程式會在 `android/` 產生 `all-know-note-release.jks` 與 `key.properties`（隨機密碼，都不進版控），並印出 Google Cloud 要填的 SHA-1。這兩個檔案要備份：遺失就不能再更新已經安裝的 App。
    ```bash
    tool/make_release_key.sh
    ```
@@ -223,7 +223,7 @@ The Google client ID and the backend's address are in `lib/core/env.dart` and ca
 
 ### Packaging a release
 
-1. The first time, make the signing key. The script asks for a password and writes `android/key.properties` (not in version control). Back the key's folder up: without it, installed apps can never be updated.
+1. The first time, make the signing key. The script makes `all-know-note-release.jks` and `key.properties` in `android/` (a random password, neither in version control) and prints the SHA-1 for Google Cloud. Back both files up: without them, installed apps can never be updated.
    ```bash
    tool/make_release_key.sh
    ```
