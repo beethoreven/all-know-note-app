@@ -1,0 +1,244 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:all_know_note/services/drive_store.dart';
+import 'package:crypto/crypto.dart';
+import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
+import 'package:plugin_platform_interface/plugin_platform_interface.dart';
+
+/// 測試用的假雲端硬碟:App 專用區與使用者看得到的資料夾都放在記憶體裡。
+class FakeCloud implements CloudStore {
+  final Map<String, FakeEntry> files = {};
+  var _next = 0;
+  bool offline = false;
+
+  /// 下載永遠不回應(模擬網路卡住)。
+  bool hangDownloads = false;
+
+  void _check() {
+    if (offline) throw const CloudError('network', '無法連上 Google 雲端硬碟，請確認網路後再試');
+  }
+
+  String _id() => 'f${_next++}';
+
+  /// Listings wait for this (when set): lets a test hold a sync pass open.
+  Future<void> Function()? beforeList;
+
+  @override
+  Future<List<CloudFile>> listAppData(String namePrefix) async {
+    _check();
+    await beforeList?.call();
+    return [
+      for (final e in files.entries)
+        if (e.value.appData && e.value.name.startsWith(namePrefix)) e.value.toCloud(e.key),
+    ];
+  }
+
+  @override
+  Future<Uint8List> readAppData(String fileId) async {
+    _check();
+    final e = files[fileId];
+    if (e == null) throw const CloudError('not_found', 'not found');
+    return Uint8List.fromList(e.bytes);
+  }
+
+  @override
+  Future<CloudFile> createAppData(String name, Uint8List bytes, {Map<String, String> props = const {}}) async {
+    _check();
+    final id = _id();
+    files[id] = FakeEntry(name, bytes, Map.of(props), appData: true);
+    return files[id]!.toCloud(id);
+  }
+
+  @override
+  Future<CloudFile> updateAppData(String fileId, Uint8List bytes, {Map<String, String> props = const {}}) async {
+    _check();
+    final e = files[fileId];
+    if (e == null) throw const CloudError('not_found', 'not found');
+    e.bytes = bytes;
+    e.props.addAll(props);
+    return e.toCloud(fileId);
+  }
+
+  /// Folders created so far.
+  final Set<String> folders = {};
+
+  @override
+  Future<String> folder(List<String> path) async {
+    _check();
+    var id = 'folder:${path.join('/')}';
+    while (trashedFolders.contains(id)) {
+      id = '$id (new)';
+    }
+    folders.add(id);
+    return id;
+  }
+
+  /// Downloads wait for this (when set) before writing: lets a test hold one download open.
+  Future<void> Function(String fileId)? beforeDownload;
+
+  /// Downloads write half the file, then fail (a connection dropped part-way).
+  bool failDownloadsHalfway = false;
+
+  /// Uploads arrive with their last byte changed (damaged on the way).
+  bool corruptUploads = false;
+
+  /// The cloud tells no MD5 of the files in the user's folders.
+  bool tellsNoMd5 = false;
+
+  /// Ids of files the user moved to the trash: still found by id, no longer by name.
+  final Set<String> trashed = {};
+
+  /// Folders the user moved to the trash: what is uploaded into one is in the trash too, and they are no
+  /// longer found.
+  final Set<String> trashedFolders = {};
+
+  /// Files the cloud gives no answer about when asked, nor deletes, with the kind of error
+  /// (CloudError.kind).
+  final Map<String, String> refuses = {};
+
+  /// What happens while the cloud is being asked about a file.
+  Future<void> Function(String fileId)? beforeAnswer;
+
+  /// How often [metadata] was asked.
+  int asked = 0;
+
+  CloudFile _told(String id) {
+    final f = files[id]!.toCloud(id);
+    return CloudFile(
+        id: id,
+        name: f.name,
+        size: f.size,
+        md5: tellsNoMd5 ? null : f.md5,
+        trashed: trashed.contains(id) || trashedFolders.contains(files[id]!.folder),
+        props: f.props);
+  }
+
+  /// Uploads wait for this (when set) before anything is stored; it may throw to fail one.
+  Future<void> Function(String name)? beforeUpload;
+
+  /// The same once the file is stored, before the app is told.
+  Future<void> Function(String name)? beforeUploadAnswer;
+
+  /// The most uploads that were under way at the same moment.
+  int mostUploadsAtOnce = 0;
+  int _uploading = 0;
+
+  @override
+  Future<CloudFile> upload(String folderId, String name, Stream<List<int>> data, int length, String mime) async {
+    _check();
+    _uploading++;
+    if (_uploading > mostUploadsAtOnce) mostUploadsAtOnce = _uploading;
+    try {
+      await beforeUpload?.call(name);
+    } finally {
+      _uploading--;
+    }
+    final bytes = <int>[];
+    await for (final chunk in data) {
+      bytes.addAll(chunk);
+    }
+    if (corruptUploads && bytes.isNotEmpty) bytes[bytes.length - 1] ^= 1;
+    final id = _id();
+    files[id] = FakeEntry(name, bytes, {}, appData: false, folder: folderId);
+    await beforeUploadAnswer?.call(name);
+    return _told(id);
+  }
+
+  @override
+  Future<void> downloadToFile(String fileId, File target, {void Function(int received, int? total)? onProgress}) async {
+    _check();
+    if (hangDownloads) await Completer<void>().future;
+    await beforeDownload?.call(fileId);
+    final e = files[fileId];
+    if (e == null) throw const CloudError('not_found', 'not found');
+    if (failDownloadsHalfway) {
+      await target.writeAsBytes(e.bytes.sublist(0, e.bytes.length ~/ 2));
+      onProgress?.call(e.bytes.length ~/ 2, e.bytes.length);
+      throw const CloudError('network', '無法連上 Google 雲端硬碟，請確認網路後再試');
+    }
+    await target.writeAsBytes(e.bytes);
+    onProgress?.call(e.bytes.length, e.bytes.length);
+  }
+
+  @override
+  Future<CloudFile?> metadata(String fileId) async {
+    _check();
+    asked++;
+    await beforeAnswer?.call(fileId);
+    final refusal = refuses[fileId];
+    if (refusal != null) throw CloudError(refusal, '問不到這個檔案');
+    return files.containsKey(fileId) ? _told(fileId) : null;
+  }
+
+  @override
+  Future<CloudFile?> findByName(String name) async {
+    _check();
+    for (final e in files.entries) {
+      if (e.value.appData || e.value.name != name) continue;
+      final found = _told(e.key);
+      if (!found.trashed) return found;
+    }
+    return null;
+  }
+
+  @override
+  Future<void> delete(String fileId) async {
+    _check();
+    if (refuses[fileId] case final kind?) throw CloudError(kind, 'refused');
+    files.remove(fileId);
+  }
+}
+
+class FakeEntry {
+  FakeEntry(this.name, this.bytes, this.props, {required this.appData, this.folder});
+
+  final String name;
+  List<int> bytes;
+  final Map<String, String> props;
+  final bool appData;
+  final String? folder;
+
+  /// Like Drive, files in the user's folders report the MD5 of what arrived.
+  CloudFile toCloud(String id) => CloudFile(
+      id: id, name: name, size: bytes.length, md5: appData ? null : md5.convert(bytes).toString(), props: Map.of(props));
+}
+
+/// 測試用的假 Google 登入：不會自動登入，Drive 權限直接給。
+class FakeGoogle extends GoogleSignInPlatform with MockPlatformInterfaceMixin {
+  @override
+  Future<void> init(InitParameters params) async {}
+
+  @override
+  Future<AuthenticationResults?>? attemptLightweightAuthentication(AttemptLightweightAuthenticationParameters p) =>
+      Future.value(null);
+
+  @override
+  bool supportsAuthenticate() => true;
+
+  @override
+  Future<AuthenticationResults> authenticate(AuthenticateParameters params) => throw UnimplementedError();
+
+  @override
+  bool authorizationRequiresUserInteraction() => false;
+
+  @override
+  Future<ClientAuthorizationTokenData?> clientAuthorizationTokensForScopes(
+          ClientAuthorizationTokensForScopesParameters params) async =>
+      const ClientAuthorizationTokenData(accessToken: 'drive');
+
+  @override
+  Future<ServerAuthorizationTokenData?> serverAuthorizationTokensForScopes(
+          ServerAuthorizationTokensForScopesParameters params) async =>
+      null;
+
+  @override
+  Future<void> clearAuthorizationToken(ClearAuthorizationTokenParams params) async {}
+
+  @override
+  Future<void> signOut(SignOutParams params) async {}
+
+  @override
+  Future<void> disconnect(DisconnectParams params) async {}
+}

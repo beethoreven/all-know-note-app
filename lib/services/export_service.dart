@@ -1,0 +1,481 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:archive/archive_io.dart';
+import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
+
+import '../core/files.dart';
+import '../core/log.dart';
+import '../core/time.dart';
+import '../data/database.dart';
+import '../data/store.dart';
+import '../domain/note.dart';
+import '../domain/mood.dart';
+import 'api_client.dart';
+import 'auth_service.dart';
+import 'drive_store.dart';
+import 'export_crypto.dart';
+import 'export_keys.dart';
+import 'sync_engine.dart';
+
+class ExportProblem implements Exception {
+  const ExportProblem(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+/// What an import found and did.
+class ImportResult {
+  const ImportResult(
+      {required this.added, required this.replaced, required this.kept, required this.images, required this.videos});
+
+  final int added;
+  final int replaced;
+
+  /// Days where the phone already had a note and the phone's was kept.
+  final int kept;
+  final int images;
+  final int videos;
+}
+
+/// How to handle days that already have a note on the phone.
+enum ImportConflict { keepPhone, useImported }
+
+/// A file of [ExportService.importAll] that was left out, and why (a sentence for the user).
+class ImportSkipped {
+  const ImportSkipped(this.name, this.reason);
+
+  /// The reason when the user answered the question about days that already have a note by
+  /// leaving the file out.
+  static const declined = '你選擇不匯入這個檔案';
+
+  final String name;
+  final String reason;
+}
+
+/// What [ExportService.importAll] did with the files it was given.
+class ImportAllResult {
+  const ImportAllResult(
+      {required this.files, required this.added, required this.replaced, required this.kept, required this.skipped});
+
+  /// Files that were imported.
+  final int files;
+
+  /// Notes, over all the imported files (see [ImportResult]).
+  final int added;
+  final int replaced;
+  final int kept;
+  final List<ImportSkipped> skipped;
+}
+
+/// Export and import:
+///
+/// - One file holds every note on the phone, the user name, the images and the videos, **encrypted as a whole**
+///   (export_crypto.dart). It goes to the user's own Drive folder 「全知筆記」. The key lives in the
+///   app's hidden Drive area (export_keys.dart); we never see it, so only the same Google account can
+///   import the file.
+/// - The file name has no personal information (a leaked file wouldn't reveal a name).
+/// - The file inside is a zip: `data.json` + `images/<id>.jpg` + `videos/<id>.mp4`.
+/// - Import also takes that zip unencrypted (a transfer package, see [ExportService.open]), for notes
+///   brought from another app.
+class ExportService {
+  ExportService(
+      {required this.store, required this.sync, required this.appVersion, required this.cloud, required this.api});
+
+  final Store store;
+
+  /// Converts files in an older format (the server holds the conversions, one per version step).
+  final ApiClient api;
+  final SyncEngine sync;
+  final String Function() appVersion;
+  final CloudStore Function({required bool interactive}) cloud;
+
+  static const folder = ['全知筆記'];
+
+  /// The format of data.json, counted apart from the app version. An app refuses a newer file and asks
+  /// for an update; an older file is converted by the server, one version at a time
+  /// (router-backend apps/all_know_note/export_formats/, whose samples/v3.json this export matches).
+  /// - 1: app 1.0.0.
+  /// - 2: app 1.1.0. Notes may hold videos (`videos/` in the zip); data.json is unchanged.
+  /// - 3: app 2.0.0. Each note has a mood (a Mood code, or null for none).
+  static const formatVersion = 3;
+
+  /// What export or import is doing now (null when neither runs), for the page to show. Kept here,
+  /// not in the page: the work goes on after the page is left, and a page opened again must show it
+  /// and not start a second run over the same scratch folder.
+  final ValueNotifier<String?> step = ValueNotifier(null);
+
+  /// Starts an export or import (app-wide, one at a time). false when one is already running.
+  bool begin(String label) {
+    if (step.value != null) return false;
+    step.value = label;
+    return true;
+  }
+
+  void update(String label) {
+    if (step.value != null) step.value = label;
+  }
+
+  void end() => step.value = null;
+
+  static String fileName(DateTime local) {
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '全知筆記_匯出_${local.year}${two(local.month)}${two(local.day)}_'
+        '${two(local.hour)}${two(local.minute)}${two(local.second)}.akn';
+  }
+
+  Future<Map<String, Object?>> buildData() async {
+    final settings = await store.allSettings();
+    final rows = (await store.allNoteRows()).where((r) => !r.deleted).toList()..sort((a, b) => a.day.compareTo(b.day));
+    return {
+      'format_version': formatVersion,
+      'user_name': settings[Keys.userName],
+      'notes': [
+        for (final r in rows)
+          {
+            'id': r.id,
+            'day': r.day,
+            'title': r.title,
+            'body': r.body,
+            'mood': r.mood,
+            'created_at': r.createdAt,
+            'updated_at': r.updatedAt,
+          },
+      ],
+    };
+  }
+
+  /// Exports to the user's Drive. [tmpDir] is a scratch folder. Returns the file's name and how many
+  /// images and videos aren't in it because the cloud, where they should be, doesn't have them: that
+  /// can't be helped by trying again, and must not keep everything else from being exported.
+  Future<({String name, int missing})> export(Directory tmpDir) async {
+    final drive = cloud(interactive: true);
+    final key = await ExportKeys(drive).getOrCreate();
+    final data = await buildData();
+    await tmpDir.create(recursive: true);
+    final zipFile = File(p.join(tmpDir.path, 'export.zip'));
+    final encoder = ZipFileEncoder()..create(zipFile.path);
+    var missing = 0;
+    try {
+      final json = utf8.encode(jsonEncode(data));
+      encoder.addArchiveFile(ArchiveFile('data.json', json.length, json));
+      final images = <String>{}, videos = <String>{};
+      for (final d in data['notes']! as List) {
+        final body = (d as Map)['body'] as String;
+        images.addAll(NoteBody.imageIds(body));
+        videos.addAll(NoteBody.videoIds(body));
+      }
+      // One that is only in the cloud is downloaded next to the zip and goes as soon as it is packed:
+      // the phone never holds more than one of them for the export, and none once it is over.
+      Future<void> pack(String id, MediaKind kind, String name, [int? level]) async {
+        final what = kind == MediaKind.video ? '影片' : '圖片';
+        switch (await sync.withFile(id, kind, tmpDir, (file) => encoder.addFile(file, name, level))) {
+          case Fetched.ok:
+            break;
+          case Fetched.gone:
+            missing++;
+          case Fetched.otherAccount:
+            throw ExportProblem('有$what在另一個 Google 帳號的雲端硬碟裡，請換回原本的帳號再匯出');
+          case Fetched.noRoom:
+            throw const ExportProblem('手機的空間不足，請先騰出空間再試');
+          case Fetched.signedOut || Fetched.noPermission || Fetched.unreachable:
+            throw ExportProblem('有$what只在雲端、現在下載不到，請確認網路後再試');
+        }
+      }
+      for (final id in images) {
+        await pack(id, MediaKind.image, 'images/$id.jpg');
+      }
+      for (final id in videos) {
+        // Stored, not compressed again: an MP4 is already compressed, and deflating tens of
+        // megabytes per video would only make the export slower.
+        await pack(id, MediaKind.video, 'videos/$id.mp4', ZipFileEncoder.store);
+      }
+    } finally {
+      await encoder.close();
+    }
+    final name = fileName(TimeRules.now().toLocal());
+    final out = File(p.join(tmpDir.path, name));
+    final header = AknHeader(
+      formatVersion: formatVersion,
+      appVersion: appVersion(),
+      exportedAt: DateTime.now().toUtc().toIso8601String(),
+      keyId: key.id,
+      noncePrefix: base64.encode(AknCrypto.randomBytes(8)),
+    );
+    await AknCrypto.encryptFile(plain: zipFile, out: out, header: header, key: key.bytes);
+    await zipFile.delete();
+    final folderId = await drive.folder(folder);
+    await drive.upload(folderId, name, out.openRead(), await out.length(), 'application/octet-stream');
+    await out.delete();
+    AppLog.info('export.done', {'notes': (data['notes']! as List).length, 'missing': missing});
+    return (name: name, missing: missing);
+  }
+
+  /// Whether [file] starts like a zip: a transfer package (see [open]).
+  static Future<bool> _isZip(File file) async {
+    final raf = await file.open();
+    try {
+      final head = await raf.read(4);
+      return head.length == 4 && head[0] == 0x50 && head[1] == 0x4B && head[2] == 0x03 && head[3] == 0x04;
+    } finally {
+      await raf.close();
+    }
+  }
+
+  /// Reads an export file. Returns the parsed data and the folders holding its images and videos.
+  ///
+  /// Also takes a **transfer package**: the same zip an export holds, not encrypted. Made on a computer
+  /// to bring notes from another app (it can't encrypt: the key is only in the user's Drive). Nothing
+  /// exports one, so an export never leaves the phone readable.
+  Future<({Map<String, Object?> data, Directory images, Directory videos})> open(File file, Directory tmpDir) async {
+    final parsed = await AknCrypto.readHeader(file);
+    final File zipFile;
+    final bool decrypted;
+    if (parsed == null) {
+      if (!await _isZip(file)) throw const ExportProblem('這不是全知筆記的匯出檔');
+      // Read in place and left where it is. When it is a picker's copy and not the user's own file,
+      // the import page removes it (cache_leftovers.dart).
+      zipFile = file;
+      decrypted = false;
+      await tmpDir.create(recursive: true);
+    } else {
+      final (header, _) = parsed;
+      if (header.formatVersion > formatVersion) throw const ExportProblem('這個檔案是新版 App 匯出的，請先更新 App');
+      final key = await ExportKeys(cloud(interactive: true)).find(header.keyId);
+      if (key == null) throw const ExportProblem('這個檔案是用另一個 Google 帳號匯出的，請改用匯出時的帳號登入');
+      await tmpDir.create(recursive: true);
+      zipFile = File(p.join(tmpDir.path, 'import.zip'));
+      decrypted = true;
+      try {
+        await AknCrypto.decryptFile(akn: file, out: zipFile, key: key.bytes);
+      } on AknCorrupted {
+        throw const ExportProblem('檔案損壞或被修改過，無法匯入');
+      }
+    }
+    final imagesDir = Directory(p.join(tmpDir.path, 'images'));
+    final videosDir = Directory(p.join(tmpDir.path, 'videos'));
+    await imagesDir.create(recursive: true);
+    await videosDir.create(recursive: true);
+    Map<String, Object?>? data;
+    final input = InputFileStream(zipFile.path);
+    try {
+      final archive = ZipDecoder().decodeStream(input);
+      for (final entry in archive) {
+        if (!entry.isFile || entry.name.contains('..')) continue;
+        if (entry.name == 'data.json') {
+          data = (jsonDecode(utf8.decode(entry.content as List<int>)) as Map).cast<String, Object?>();
+        } else if (entry.name.startsWith('images/') && entry.name.endsWith('.jpg')) {
+          await File(p.join(imagesDir.path, p.basename(entry.name))).writeAsBytes(entry.content as List<int>);
+        } else if (entry.name.startsWith('videos/') && entry.name.endsWith('.mp4')) {
+          // Straight to a file: a video is tens of megabytes.
+          final out = OutputFileStream(p.join(videosDir.path, p.basename(entry.name)));
+          try {
+            entry.writeContent(out);
+          } finally {
+            await out.close();
+          }
+        }
+      }
+    } finally {
+      await input.close();
+    }
+    if (decrypted) await zipFile.delete();
+    if (!decrypted && data == null) throw const ExportProblem('這不是全知筆記的匯出檔');
+    if (data == null || data['format_version'] is! int || data['notes'] is! List) {
+      throw const ExportProblem('檔案內容不完整，無法匯入');
+    }
+    // An export's version is checked from its header, before decrypting; a package has only this one.
+    if ((data['format_version']! as int) > formatVersion) throw const ExportProblem('這個檔案是新版 App 匯出的，請先更新 App');
+    return (data: await _upgrade(data), images: imagesDir, videos: videosDir);
+  }
+
+  /// A file in an older format: only its data.json goes to the server, which converts it one version
+  /// at a time and keeps nothing (images and videos never leave the phone). Needs the network and a
+  /// signed-in account; five a day per account.
+  Future<Map<String, Object?>> _upgrade(Map<String, Object?> data) async {
+    if (data['format_version'] == formatVersion) return data;
+    update('轉換舊格式');
+    final Map<String, dynamic> res;
+    try {
+      res = await api.convert(data);
+    } on NotSignedIn {
+      throw const ExportProblem('匯入舊格式的檔案需要先登入');
+    } on ApiError catch (e) {
+      AppLog.warn('import.convert_failed', {'status': e.status, 'code': e.code});
+      if (e.isDailyLimit) throw const ExportProblem('今天的格式轉換次數已經用完，請明天再試');
+      if (e.code == 'invalid_file') throw const ExportProblem('檔案內容不符合格式，無法匯入');
+      throw ExportProblem(e.message);
+    }
+    if ((res['missing'] as List? ?? const []).isNotEmpty) {
+      // No format has such a field yet; when one does, the app asks the user for it.
+      throw const ExportProblem('這個檔案缺少新版需要的資料，請更新 App 後再試');
+    }
+    final converted = res['data'];
+    if (res['format_version'] != formatVersion || converted is! Map || converted['notes'] is! List) {
+      throw const ExportProblem('格式轉換的結果不對，請把這個問題回報給我們');
+    }
+    return converted.cast<String, Object?>();
+  }
+
+  /// Imports [files] one after another. A file that can't be imported is left out with its reason
+  /// and the next one goes on: one bad file doesn't cost the others.
+  ///
+  /// - [scratch] gives a fresh folder for one file; it is removed before the next file is read, so
+  ///   the phone never holds more than one file taken apart.
+  /// - [afterRead] runs once a file has been read or refused, before its notes are brought in:
+  ///   the caller removes the picker's copy of it there (cache_leftovers.dart).
+  /// - [onConflict] is asked for each file with days where the phone already has another note;
+  ///   null leaves that file out.
+  /// - [reason] turns what went wrong into the sentence kept in [ImportAllResult.skipped].
+  /// - [onFile] is told which file is next (0-based), for a progress line.
+  Future<ImportAllResult> importAll(
+    List<File> files, {
+    required Future<Directory> Function() scratch,
+    required Future<ImportConflict?> Function(File file, List<Day> days) onConflict,
+    required String Function(Object error) reason,
+    Future<void> Function(File file)? afterRead,
+    void Function(int index)? onFile,
+  }) async {
+    var done = 0, added = 0, replaced = 0, kept = 0;
+    final skipped = <ImportSkipped>[];
+    for (var i = 0; i < files.length; i++) {
+      final file = files[i];
+      onFile?.call(i);
+      Directory? tmp;
+      try {
+        final ({Map<String, Object?> data, Directory images, Directory videos}) opened;
+        try {
+          tmp = await scratch();
+          opened = await open(file, tmp);
+        } finally {
+          await afterRead?.call(file);
+        }
+        final days = await conflicts(opened.data);
+        var choice = ImportConflict.keepPhone;
+        if (days.isNotEmpty) {
+          final picked = await onConflict(file, days);
+          if (picked == null) {
+            skipped.add(ImportSkipped(p.basename(file.path), ImportSkipped.declined));
+            continue;
+          }
+          choice = picked;
+        }
+        final result = await apply(opened.data, opened.images, opened.videos, choice);
+        done++;
+        added += result.added;
+        replaced += result.replaced;
+        kept += result.kept;
+      } catch (e, st) {
+        AppLog.error('import.file_skipped', e, st);
+        skipped.add(ImportSkipped(p.basename(file.path), reason(e)));
+      } finally {
+        try {
+          if (tmp != null && await tmp.exists()) await tmp.delete(recursive: true);
+        } catch (e) {
+          AppLog.warn('transfer.tmp_cleanup_failed', {'type': e.runtimeType.toString()});
+        }
+      }
+    }
+    AppLog.info('import.all_done', {'files': done, 'skipped': skipped.length});
+    return ImportAllResult(files: done, added: added, replaced: replaced, kept: kept, skipped: skipped);
+  }
+
+  /// Days in [data] where the phone already has a different note.
+  Future<List<Day>> conflicts(Map<String, Object?> data) async {
+    final out = <Day>[];
+    for (final d in (data['notes']! as List).cast<Map>()) {
+      final day = Day.parse(d['day'] as String);
+      final mine = await store.noteOn(day);
+      if (mine != null && mine.id != d['id']) out.add(day);
+    }
+    return out;
+  }
+
+  /// Merges the imported notes. Same note (same id): the newer change wins. A different note on a
+  /// day that has one: [conflict] decides. Imported notes upload with the next sync.
+  Future<ImportResult> apply(Map<String, Object?> data, Directory images, Directory videos, ImportConflict conflict) async {
+    var added = 0, replaced = 0, kept = 0, imageCount = 0, videoCount = 0;
+    for (final d in (data['notes']! as List).cast<Map>()) {
+      final id = d['id'], dayText = d['day'], updated = d['updated_at'];
+      if (id is! String || dayText is! String || updated is! int) continue;
+      final body = d['body'] is String ? d['body'] as String : NoteBody.empty;
+      final row = NoteRow(
+        id: id,
+        day: dayText,
+        title: d['title'] is String ? d['title'] as String : '',
+        body: body,
+        bodyPlain: NoteBody.plainText(body),
+        // Files exported before moods existed have none.
+        mood: Mood.tryParse(d['mood'])?.code,
+        createdAt: d['created_at'] is int ? d['created_at'] as int : updated,
+        updatedAt: updated,
+        deleted: false,
+        dirty: true,
+      );
+      final mineSameId = await store.byId(id);
+      if (mineSameId != null) {
+        if (mineSameId.updatedAt >= updated) continue;
+      }
+      final onDay = await store.noteOn(Day.parse(dayText));
+      final replacing = onDay != null && onDay.id != id;
+      if (replacing && conflict == ImportConflict.keepPhone) {
+        kept++;
+        continue;
+      }
+      final broughtIn = <(String, MediaKind)>[
+        for (final imageId in NoteBody.imageIds(body))
+          if (await _bringIn(imageId, MediaKind.image, images)) (imageId, MediaKind.image),
+        for (final videoId in NoteBody.videoIds(body))
+          if (await _bringIn(videoId, MediaKind.video, videos)) (videoId, MediaKind.video),
+      ];
+      imageCount += broughtIn.where((m) => m.$2 == MediaKind.image).length;
+      videoCount += broughtIn.where((m) => m.$2 == MediaKind.video).length;
+      // Replacing is one step: the phone's note is never deleted without the imported one taking its day.
+      await store.db.transaction(() async {
+        if (replacing) await store.tombstone(onDay.id);
+        // toCompanion(false): null columns (no mood) overwrite too.
+        await store.db.into(store.db.notes).insertOnConflictUpdate(row.toCompanion(false));
+      });
+      // Only now that a note uses them: until then their being new keeps them (Store.cleanupMedia).
+      for (final (mediaId, kind) in broughtIn) {
+        await store.markUnseen(mediaId, kind);
+      }
+      replacing ? replaced++ : added++;
+    }
+    // Images and videos of replaced notes are no longer used. They go with the next saved note or the
+    // next start, not now: a note may be open for editing meanwhile (Store.cleanupMedia).
+    final name = data['user_name'];
+    if (name is String && name.trim().isNotEmpty && await store.getSetting(Keys.userName) == null) {
+      await store.setSetting(Keys.userName, name);
+    }
+    AppLog.info('import.done',
+        {'added': added, 'replaced': replaced, 'kept': kept, 'images': imageCount, 'videos': videoCount});
+    return ImportResult(added: added, replaced: replaced, kept: kept, images: imageCount, videos: videoCount);
+  }
+
+  /// Copies one image or video of an export onto the phone, unless the phone has it. true when it was
+  /// copied. A row saying that the cloud has it is no reason to leave it out: it may be gone there. When
+  /// it isn't, the next sync frees the phone's copy again.
+  Future<bool> _bringIn(String id, MediaKind kind, Directory from) async {
+    final src = File(p.join(from.path, '$id.${kind.ext}'));
+    final dst = store.mediaFile(id, kind);
+    if (!await src.exists() || await dst.exists()) return false;
+    await dst.parent.create(recursive: true);
+    // Under a temporary name until complete: a half-copied file at the real name would be shown
+    // (and uploaded) as if it were whole.
+    final tmp = File('${dst.path}.part');
+    try {
+      await src.copy(tmp.path);
+      await tmp.rename(dst.path);
+    } catch (_) {
+      await deleteIfThere(tmp); // Most likely the phone is full: half a file would only take more room.
+      rethrow;
+    }
+    await store.addMedia(id, kind);
+    return true;
+  }
+}

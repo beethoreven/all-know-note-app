@@ -1,0 +1,1352 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:all_know_note/app.dart';
+import 'package:all_know_note/core/time.dart';
+import 'package:all_know_note/data/database.dart';
+import 'package:all_know_note/data/store.dart';
+import 'package:all_know_note/domain/note.dart';
+import 'package:all_know_note/domain/mood.dart';
+import 'package:all_know_note/services/api_client.dart';
+import 'package:all_know_note/services/auth_service.dart';
+import 'package:all_know_note/services/daily_check.dart';
+import 'package:all_know_note/services/diagnostics.dart';
+import 'package:all_know_note/services/export_service.dart';
+import 'package:all_know_note/services/font_manager.dart';
+import 'package:all_know_note/services/housekeeping.dart';
+import 'package:all_know_note/services/sync_engine.dart';
+import 'package:all_know_note/services/video_service.dart';
+import 'package:all_know_note/state/providers.dart';
+import 'package:all_know_note/ui/editor/toolbar.dart';
+import 'package:all_know_note/ui/editor/video_player_page.dart';
+import 'package:all_know_note/ui/editor/video_trim_page.dart';
+import 'package:all_know_note/ui/widgets/mood.dart';
+import 'package:archive/archive.dart';
+import 'package:drift/drift.dart' show driftRuntimeOptions;
+import 'package:drift/native.dart';
+import 'package:file_picker/file_picker.dart';
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter_quill/flutter_quill.dart' show QuillEditor;
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
+import 'package:flutter_test/flutter_test.dart';
+import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
+import 'package:image_picker/image_picker.dart' show XFile;
+import 'package:path/path.dart' as p;
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
+import 'package:plugin_platform_interface/plugin_platform_interface.dart';
+import 'package:url_launcher_platform_interface/link.dart';
+import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
+import 'package:video_player_platform_interface/video_player_platform_interface.dart';
+
+import 'fake_video_player.dart';
+import 'services/fake_cloud.dart';
+import 'services/fake_video.dart';
+
+/// "Now" in tests: 2026-11-11 12:00 in Taipei, whatever the computer's time zone.
+final fixedNow = DateTime.utc(2026, 11, 11, 4);
+
+void main() {
+  driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
+  late Directory images;
+
+  setUp(() {
+    GoogleSignInPlatform.instance = _NoGooglePlatform();
+    TimeRules.now = () => fixedNow;
+    images = Directory.systemTemp.createTempSync('akn_ui_');
+  });
+
+  tearDown(() {
+    TimeRules.now = DateTime.now;
+    images.deleteSync(recursive: true);
+  });
+
+  Future<Store> pumpApp(
+    WidgetTester tester, {
+    String? name = '小明',
+    List<NoteInput> notes = const [],
+    bool signedIn = false,
+    List<Override> overrides = const [],
+    Map<String, String> settings = const {},
+    Size size = const Size(1080, 2400),
+  }) async {
+    tester.view.physicalSize = size;
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    final store = Store(AppDb(NativeDatabase.memory()), imagesDir: images);
+    final auth = AuthService(StoreAuthStorage(store));
+    await tester.runAsync(() async {
+      if (name != null) await store.setSetting(Keys.userName, name);
+      for (final e in settings.entries) {
+        await store.setSetting(e.key, e.value);
+      }
+      for (final d in notes) {
+        await store.save(d);
+      }
+      if (signedIn) {
+        await store.setSetting('auth_user', jsonEncode({'sub': 'u1', 'email': 'me@example.com', 'name': '小明'}));
+      }
+      await auth.init();
+    });
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          storeProvider.overrideWithValue(store),
+          authServiceProvider.overrideWithValue(auth),
+          diagnosticsProvider.overrideWithValue(Diagnostics(store)..noBackupDir = images.path),
+          // No backend in UI tests: the daily check and feedback stay off the network.
+          apiClientProvider.overrideWithValue(ApiClient(baseUrl: '')),
+          // No phone to ask about its network.
+          wifiArrivedProvider.overrideWithValue(const Stream<void>.empty()),
+          ...overrides,
+        ],
+        child: const AllKnowNoteApp(),
+      ),
+    );
+    await settle(tester);
+    return store;
+  }
+
+  appTest('first launch asks for a name, then shows「名字的筆記」and the tabs', (tester) async {
+    await pumpApp(tester, name: null);
+    expect(find.text('設定名字'), findsOneWidget);
+    // Start fresh, or bring earlier notes back.
+    expect(find.text('從匯出檔匯入'), findsOneWidget);
+    expect(find.text('從雲端取回'), findsOneWidget);
+    await tester.tap(find.text('設定名字'));
+    await settle(tester);
+    await tester.enterText(find.byType(TextField), '  小美  ');
+    await tester.pump();
+    await tester.tap(find.text('確定'));
+    await settle(tester);
+    expect(find.text('小美的筆記'), findsOneWidget);
+    for (final tab in ['行事曆', '篩選', '搜尋', '即將推出']) {
+      expect(find.text(tab), findsOneWidget);
+    }
+  });
+
+  group('forced update', () {
+    const release = 'https://github.com/beethoreven/all-know-note-app/releases/latest';
+    late _FakeLauncher launcher;
+
+    setUp(() => UrlLauncherPlatform.instance = launcher = _FakeLauncher());
+
+    Future<void> blocked(WidgetTester tester, String url, {String reason = '', Size? size}) async {
+      await pumpApp(tester, overrides: [appVersionProvider.overrideWithValue('1.0.0')], size: size ?? const Size(1080, 2400), settings: {
+        CheckKeys.forceMin: '9.0.0',
+        CheckKeys.forceUrl: url,
+        CheckKeys.forceReason: reason,
+      });
+      expect(find.text('請更新全知筆記'), findsOneWidget);
+    }
+
+    appTest('still lets you export', (tester) async {
+      await blocked(tester, release);
+      await tester.tap(find.text('匯出筆記'));
+      await settle(tester);
+      expect(find.text('匯入／匯出'), findsOneWidget);
+      expect(find.widgetWithText(FilledButton, '匯出'), findsOneWidget);
+    });
+
+    appTest('our release link opens from the button and from the address, and can be copied', (tester) async {
+      final copied = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') copied.add((call.arguments as Map)['text'] as String);
+        return null;
+      });
+      addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+      await blocked(tester, release);
+      await tester.tap(find.text('前往更新'));
+      await tester.pump();
+      await tester.tap(find.text(release));
+      await tester.pump();
+      expect(launcher.opened, [release, release]);
+      await tester.tap(find.byTooltip('複製更新網址'));
+      await tester.pump();
+      expect(copied, [release]);
+      expect(find.text('已複製更新網址'), findsOneWidget);
+      await settle(tester);
+    });
+
+    appTest('a link that is not ours is neither shown nor opened: the website is', (tester) async {
+      await blocked(tester, 'https://example.com/all-know-note.apk');
+      expect(find.textContaining('example.com'), findsNothing);
+      expect(find.text(UpdateLinks.website), findsOneWidget);
+      await tester.tap(find.text('前往更新'));
+      await tester.pump();
+      expect(launcher.opened, [UpdateLinks.website]);
+      expect(find.textContaining('更新網址不對'), findsOneWidget);
+      await settle(tester);
+    });
+
+    appTest('no link set: the website', (tester) async {
+      await blocked(tester, '');
+      await tester.tap(find.text(UpdateLinks.website));
+      await tester.pump();
+      expect(launcher.opened, [UpdateLinks.website]);
+      expect(find.textContaining('更新網址不對'), findsNothing);
+    });
+
+    appTest('the smallest screen at a large text size: no overflow, every button reachable', (tester) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 1.15;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await blocked(tester, release,
+          reason: '這是一段比較長的更新原因，用來確認小螢幕放大字級時版面不會超出畫面。', size: const Size(960, 1920));
+      expect(tester.takeException(), isNull);
+      for (final f in [find.text('前往更新'), find.byTooltip('複製更新網址'), find.text('重新檢查'), find.text('匯出筆記')]) {
+        await tester.scrollUntilVisible(f, 50, scrollable: find.byType(Scrollable).first);
+        expect(f.hitTestable(), findsOneWidget);
+      }
+    });
+  });
+
+  appTest('tap an empty day → write → save → view; the calendar shows a plain dot', (tester) async {
+    final store = await pumpApp(tester);
+    expect(find.text('筆記'), findsNothing);
+    await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），沒有筆記$')));
+    await settle(tester);
+    expect(find.text('2026/11/11（三）'), findsOneWidget);
+    expect(find.text('儲存'), findsOneWidget);
+    expect(find.byType(NoteToolbar), findsOneWidget);
+
+    // No title → refused.
+    await tester.tap(find.text('儲存'));
+    await settle(tester);
+    expect(find.text('請輸入標題'), findsOneWidget);
+
+    await tester.enterText(find.widgetWithText(TextField, '標題'), '下雨天');
+    await tester.tap(find.text('儲存'));
+    await settle(tester);
+    expect(find.text('編輯'), findsOneWidget);
+    expect(find.text('刪除'), findsOneWidget);
+    expect(find.byType(NoteToolbar), findsNothing);
+
+    await tester.tap(find.text('返回'));
+    await settle(tester);
+    // No mood: a dot without a word.
+    expect(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），有筆記$')), findsOneWidget);
+    expect(find.text('筆記'), findsNothing);
+    expect(find.text('無'), findsNothing);
+    final saved = await tester.runAsync(() => store.noteOn(const Day(2026, 11, 11)));
+    expect(saved!.title, '下雨天');
+    expect(saved.mood, isNull);
+  });
+
+  group('mood', () {
+    Future<void> pick(WidgetTester tester, String from, String to) async {
+      await tester.tap(find.bySemanticsLabel('心情：$from'));
+      await settle(tester);
+      for (final word in ['無', '平靜', '開心', '憤怒', '憂鬱', '難受', '緊張']) {
+        expect(find.text(word), findsWidgets, reason: 'the list offers $word');
+      }
+      await tester.tap(find.text(to).last);
+      await settle(tester);
+    }
+
+    appTest('picked while writing: shown when viewing and on the calendar', (tester) async {
+      final store = await pumpApp(tester);
+      await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），沒有筆記$')));
+      await settle(tester);
+      expect(find.bySemanticsLabel('心情：無'), findsOneWidget);
+      await tester.enterText(find.widgetWithText(TextField, '標題'), '晴天');
+      await pick(tester, '無', '開心');
+      expect(find.bySemanticsLabel('心情：開心'), findsOneWidget);
+      await tester.tap(find.text('儲存'));
+      await settle(tester);
+
+      // Viewing: the mood next to the title, not a button.
+      expect(find.text('開心'), findsOneWidget);
+      expect(find.byType(PopupMenuButton<({Mood? mood})>), findsNothing);
+
+      await tester.tap(find.text('返回'));
+      await settle(tester);
+      expect(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），有筆記，心情開心$')), findsOneWidget);
+      expect(find.text('開心'), findsOneWidget);
+      final saved = await tester.runAsync(() => store.noteOn(const Day(2026, 11, 11)));
+      expect(saved!.mood, Mood.happy);
+    });
+
+    appTest('changing only the mood counts as a change; 無 takes it away again', (tester) async {
+      final store = await pumpApp(tester,
+          notes: [NoteInput(day: const Day(2026, 11, 5), title: '心情', body: NoteBody.empty, mood: Mood.calm)]);
+      expect(find.text('平靜'), findsOneWidget);
+      await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/05（四），有筆記，心情平靜$')));
+      await settle(tester);
+      await tester.tap(find.text('編輯'));
+      await settle(tester);
+      await pick(tester, '平靜', '難受');
+      await tester.tap(find.text('取消'));
+      await settle(tester);
+      expect(find.text('要放棄這次的修改嗎？'), findsOneWidget);
+      await tester.tap(find.text('繼續寫'));
+      await settle(tester);
+
+      await pick(tester, '難受', '無');
+      await tester.tap(find.text('儲存'));
+      await settle(tester);
+      expect(find.text('無'), findsNothing, reason: 'viewing shows nothing when no mood is chosen');
+      final saved = await tester.runAsync(() => store.noteOn(const Day(2026, 11, 5)));
+      expect(saved!.mood, isNull);
+    });
+
+    appTest('on the calendar a plain dot sits where a mood dot does', (tester) async {
+      await pumpApp(tester, notes: [
+        NoteInput(day: const Day(2026, 11, 3), title: '沒心情', body: NoteBody.empty),
+        NoteInput(day: const Day(2026, 11, 4), title: '有心情', body: NoteBody.empty, mood: Mood.nervous),
+      ]);
+      Offset dotIn(String day) => tester.getCenter(find.descendant(
+          of: find.bySemanticsLabel(RegExp('^2026/11/$day')), matching: find.byType(MoodDot)));
+      final plain = dotIn('03'), mood = dotIn('04');
+      expect(plain.dy, mood.dy);
+      final cell = tester.getRect(find.bySemanticsLabel(RegExp(r'^2026/11/03')));
+      final moodCell = tester.getRect(find.bySemanticsLabel(RegExp(r'^2026/11/04')));
+      expect(plain.dx - cell.left, closeTo(mood.dx - moodCell.left, 0.01), reason: 'not centred on its own');
+      expect(find.text('緊張'), findsOneWidget);
+    });
+
+    appTest('the smallest screen at a large text size: the title and the mood box fit', (tester) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await pumpApp(tester,
+          size: const Size(960, 1920),
+          notes: [NoteInput(day: const Day(2026, 11, 5), title: '一二三四五六七八九十一二三四五六七八九十', body: NoteBody.empty, mood: Mood.gloomy)]);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/05')));
+      await settle(tester);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('編輯'));
+      await settle(tester);
+      expect(tester.takeException(), isNull);
+      expect(find.bySemanticsLabel('心情：憂鬱').hitTestable(), findsOneWidget);
+    });
+  });
+
+  appTest('cancel with something written asks first', (tester) async {
+    await pumpApp(tester);
+    await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/11')));
+    await settle(tester);
+    await tester.enterText(find.widgetWithText(TextField, '標題'), 'x');
+    await tester.tap(find.text('取消'));
+    await settle(tester);
+    expect(find.text('要放棄這篇還沒儲存的筆記嗎？'), findsOneWidget);
+    await tester.tap(find.text('放棄'));
+    await settle(tester);
+    expect(find.text('小明的筆記'), findsOneWidget);
+  });
+
+  appTest('delete needs a confirm and then typing 刪除筆記', (tester) async {
+    final store = await pumpApp(
+      tester,
+      notes: [NoteInput(day: const Day(2026, 11, 5), title: '要刪的', body: NoteBody.empty)],
+    );
+    await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/05（四），有筆記$')));
+    await settle(tester);
+    await tester.tap(find.text('刪除'));
+    await settle(tester);
+    await tester.tap(find.widgetWithText(FilledButton, '刪除'));
+    await settle(tester);
+    final confirm = find.widgetWithText(FilledButton, '刪除');
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+    await tester.enterText(find.byType(TextField), '刪除筆記');
+    await tester.pump();
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNotNull);
+    await tester.tap(confirm);
+    await settle(tester);
+    expect(find.text('小明的筆記'), findsOneWidget);
+    expect(await tester.runAsync(() => store.noteOn(const Day(2026, 11, 5))), isNull);
+  });
+
+  appTest('search: blank asks for text; results list oldest first; nothing → 沒有結果', (tester) async {
+    await pumpApp(
+      tester,
+      notes: [
+        NoteInput(day: const Day(2026, 11, 9), title: 'An Apple', body: NoteBody.empty),
+        NoteInput(day: const Day(2026, 11, 2), title: 'apple pie', body: NoteBody.empty),
+      ],
+    );
+    await tester.tap(find.text('搜尋'));
+    await settle(tester);
+    await tester.tap(find.byTooltip('搜尋'));
+    await settle(tester);
+    expect(find.text('請輸入要搜尋的文字'), findsOneWidget);
+
+    await tester.enterText(find.widgetWithText(TextField, '搜尋文字'), ' APPLE ');
+    await tester.tap(find.byTooltip('搜尋'));
+    await settle(tester);
+    final first = tester.getTopLeft(find.text('apple pie')).dy;
+    final second = tester.getTopLeft(find.text('An Apple')).dy;
+    expect(first, lessThan(second));
+
+    await tester.enterText(find.widgetWithText(TextField, '搜尋文字'), 'banana');
+    await tester.tap(find.byTooltip('搜尋'));
+    await settle(tester);
+    expect(find.text('沒有結果'), findsOneWidget);
+  });
+
+  appTest('filter tab lists this year by default and shows 沒有結果 for an empty month', (tester) async {
+    await pumpApp(
+      tester,
+      notes: [NoteInput(day: const Day(2026, 3, 1), title: '三月', body: NoteBody.empty)],
+    );
+    await tester.tap(find.text('篩選'));
+    await settle(tester);
+    // Year, 「月：不指定」 and 「日：不指定」 fit on one line on a 360 dp wide phone.
+    final rowY = tester.getCenter(find.text('2026 年').last).dy;
+    expect(tester.getCenter(find.text('月：不指定')).dy, rowY);
+    expect(tester.getCenter(find.text('日：不指定')).dy, rowY);
+    expect(find.text('三月'), findsOneWidget);
+    expect(find.text('2026/03/01（日）'), findsOneWidget);
+    await tester.tap(find.text('月：不指定'));
+    await settle(tester);
+    await tester.tap(find.text('4 月'));
+    await settle(tester);
+    expect(find.text('沒有結果'), findsOneWidget);
+  });
+
+  appTest('signed out shows the Google sign-in button', (tester) async {
+    await pumpApp(tester);
+    expect(find.byTooltip('用 Google 帳號登入'), findsOneWidget);
+  });
+
+  appTest('a remembered account is signed in on launch (restart test at the UI level)', (tester) async {
+    await pumpApp(tester, signedIn: true);
+    expect(find.byTooltip('用 Google 帳號登入'), findsNothing);
+    expect(find.byTooltip('me@example.com'), findsOneWidget);
+    expect((GoogleSignInPlatform.instance as _NoGooglePlatform).lightweightCalls, 0);
+  });
+
+  appTest('the ⋮ menu opens the terms and the privacy policy', (tester) async {
+    await pumpApp(tester);
+    await tester.tap(find.byTooltip('更多'));
+    await settle(tester);
+    await tester.tap(find.text('隱私權政策'));
+    await settle(tester);
+    expect(find.textContaining('你寫的筆記、圖片與影片只存在你的手機'), findsOneWidget);
+    await tester.tap(find.byTooltip('返回'));
+    await settle(tester);
+    await tester.tap(find.byTooltip('更多'));
+    await settle(tester);
+    await tester.tap(find.text('使用者條款'));
+    await settle(tester);
+    expect(find.textContaining('歡迎使用「全知筆記」'), findsOneWidget);
+  });
+
+  appTest('an export still running after leaving the page: opened again, it shows that and offers no second run',
+      (tester) async {
+    await pumpApp(tester);
+    final container = ProviderScope.containerOf(tester.element(find.byType(AllKnowNoteApp)), listen: false);
+    final service = container.read(exportServiceProvider);
+    expect(service.begin('正在匯出，請勿關閉 App'), isTrue); // started on an earlier visit to the page
+    await tester.tap(find.byIcon(Icons.more_vert_rounded));
+    await settle(tester);
+    await tester.tap(find.text('匯入/匯出'));
+    // A spinner is showing, so no pumpAndSettle.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    Finder button(String label) =>
+        find.ancestor(of: find.text(label), matching: find.byWidgetPredicate((w) => w is ButtonStyleButton));
+    expect(find.text('正在匯出，請勿關閉 App…'), findsOneWidget);
+    expect(tester.widget<ButtonStyleButton>(button('匯出')).onPressed, isNull);
+    expect(tester.widget<ButtonStyleButton>(button('匯入')).onPressed, isNull);
+    expect(service.begin('正在讀取匯出檔'), isFalse, reason: 'one export or import at a time');
+    service.end();
+    await tester.pump();
+    expect(tester.widget<ButtonStyleButton>(button('匯出')).onPressed, isNotNull);
+  });
+
+  Override syncWith(FakeCloud cloud) => syncEngineProvider.overrideWith((ref) {
+        final engine = SyncEngine(
+            store: ref.watch(storeProvider), auth: ref.watch(authServiceProvider), cloud: ({required interactive}) => cloud);
+        ref.onDispose(engine.dispose);
+        return engine;
+      });
+
+  appTest('first launch → 從雲端取回: the name and the notes come back, then the main screen opens', (tester) async {
+    GoogleSignInPlatform.instance = FakeGoogle(); // Drive access granted
+    final cloud = FakeCloud();
+    final at = fixedNow.millisecondsSinceEpoch;
+    Uint8List json(Object v) => Uint8List.fromList(utf8.encode(jsonEncode(v)));
+    await tester.runAsync(() async {
+      await cloud.createAppData('akn_profile.json', json({'v': 1, 'user_name': '小美'}), props: {'u': '$at'});
+      await cloud.createAppData(
+          'akn_note_d1.json',
+          json({'v': 1, 'id': 'd1', 'day': '2026-11-10', 'title': '雲端的筆記', 'body': NoteBody.empty,
+            'created_at': at, 'updated_at': at, 'deleted': false}),
+          props: {'u': '$at', 'd': '0', 'day': '2026-11-10'});
+    });
+    final store = await pumpApp(tester, name: null, signedIn: true, overrides: [syncWith(cloud)]);
+    await tester.tap(find.text('從雲端取回'));
+    await settle(tester);
+    expect(find.text('小美的筆記'), findsOneWidget);
+    expect(find.bySemanticsLabel(RegExp(r'^2026/11/10（二），有筆記$')), findsOneWidget);
+    expect(await tester.runAsync(() => store.getSetting(SyncKeys.notes)), '1', reason: 'sync stays on');
+  });
+
+  appTest('first launch → 從雲端取回 with nothing in the cloud: says so and stays on the first page', (tester) async {
+    GoogleSignInPlatform.instance = FakeGoogle();
+    await pumpApp(tester, name: null, signedIn: true, overrides: [syncWith(FakeCloud())]);
+    await tester.tap(find.text('從雲端取回'));
+    await settle(tester);
+    expect(find.textContaining('雲端上沒有找到之前同步的筆記'), findsOneWidget);
+    await tester.tap(find.text('好'));
+    await settle(tester);
+    expect(find.text('設定名字'), findsOneWidget);
+  });
+
+  appTest('importing a transfer package from the page brings its notes in; the copy the picker made of the file '
+      'doesn\'t stay, imported or refused', (tester) async {
+    GoogleSignInPlatform.instance = FakeGoogle();
+    // The app's cache folder, where Android's picker puts a copy of whatever is picked.
+    final cache = Directory.systemTemp.createTempSync('akn_ui_cache_');
+    final paths = PathProviderPlatform.instance, pickers = FilePickerPlatform.instance;
+    final picker = _FilePicker();
+    PathProviderPlatform.instance = _CacheFolder(cache.path);
+    FilePickerPlatform.instance = picker;
+    addTearDown(() {
+      PathProviderPlatform.instance = paths;
+      FilePickerPlatform.instance = pickers;
+      cache.deleteSync(recursive: true);
+    });
+    File copyOf(String name, Map<String, List<int>> entries) {
+      final archive = Archive();
+      entries.forEach((n, bytes) => archive.addFile(ArchiveFile(n, bytes.length, bytes)));
+      return File(p.join(cache.path, 'file_picker', '3f2b8c1e-9a4d-4c7b-8e21-0d5f6a7b8c9d', name))
+        ..createSync(recursive: true)
+        ..writeAsBytesSync(ZipEncoder().encode(archive));
+    }
+
+    final store = await pumpApp(tester, signedIn: true, overrides: [syncWith(FakeCloud())]);
+    final service =
+        ProviderScope.containerOf(tester.element(find.byType(AllKnowNoteApp)), listen: false).read(exportServiceProvider);
+    await tester.tap(find.byIcon(Icons.more_vert_rounded));
+    await settle(tester);
+    await tester.tap(find.text('匯入/匯出'));
+    await settle(tester);
+
+    /// Picks [file] for 匯入 and waits until the import has said [message] and finished with the file.
+    Future<void> importFile(File file, String message) async {
+      picker.next = file.path;
+      await tester.tap(find.ancestor(of: find.text('匯入'), matching: find.byWidgetPredicate((w) => w is ButtonStyleButton)));
+      // The import reads and writes real files, so it gets turns until it is done. A spinner shows
+      // meanwhile, so no pumpAndSettle.
+      var said = false;
+      for (var i = 0; i < 300 && !(said && service.step.value == null && !file.existsSync()); i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        await tester.pump(const Duration(milliseconds: 50));
+        said = said || find.textContaining(message).evaluate().isNotEmpty;
+      }
+      expect(said, isTrue, reason: 'the page should say「$message」');
+      expect(service.step.value, isNull);
+      await settle(tester);
+    }
+
+    final package = copyOf('transfer.zip', {
+      'data.json': utf8.encode(jsonEncode({
+        'format_version': ExportService.formatVersion,
+        'user_name': null,
+        'notes': [
+          {'id': 'd-moved', 'day': '2026-11-10', 'title': '搬過來的', 'body': NoteBody.empty, 'created_at': 1, 'updated_at': 2},
+        ],
+      })),
+    });
+    await importFile(package, '匯入完成：新增 1 篇');
+    expect((await tester.runAsync(() => store.noteOn(const Day(2026, 11, 10))))!.title, '搬過來的');
+    expect(package.existsSync(), isFalse, reason: 'a transfer package is not encrypted: its copy must not stay');
+
+    final photos = copyOf('photos.zip', {'a.jpg': [1, 2]});
+    await importFile(photos, '這不是全知筆記的匯出檔');
+    expect(photos.existsSync(), isFalse, reason: 'a refused file\'s copy doesn\'t stay either');
+    expect(Directory(p.join(cache.path, 'file_picker')).existsSync(), isFalse);
+
+    // Several files picked at once: the one that can't be imported is named with its reason, the
+    // others come in, and no copy stays.
+    Map<String, List<int>> noteOn(String day, String title) => {
+          'data.json': utf8.encode(jsonEncode({
+            'format_version': ExportService.formatVersion,
+            'user_name': null,
+            'notes': [
+              {'id': 'd-$day', 'day': day, 'title': title, 'body': NoteBody.empty, 'created_at': 1, 'updated_at': 2},
+            ],
+          })),
+        };
+    final batch = [
+      copyOf('first.zip', noteOn('2026-11-12', '第一包')),
+      copyOf('holiday.zip', {'a.jpg': [1, 2]}),
+      copyOf('third.zip', noteOn('2026-11-13', '第三包')),
+    ];
+    picker.all = [for (final f in batch) f.path];
+    await importFile(batch.last, '匯入了 2 個檔案：新增 2 篇');
+    expect(find.textContaining('holiday.zip：這不是全知筆記的匯出檔'), findsOneWidget);
+    await tester.tap(find.text('好'));
+    await settle(tester);
+    expect((await tester.runAsync(() => store.noteOn(const Day(2026, 11, 12))))!.title, '第一包');
+    expect((await tester.runAsync(() => store.noteOn(const Day(2026, 11, 13))))!.title, '第三包');
+    expect(Directory(p.join(cache.path, 'file_picker')).existsSync(), isFalse);
+  });
+
+  group('changing month', () {
+    // The calendar opens on 2026/11 (fixedNow); a day of the month on screen tells which month it is.
+    Finder november() => find.bySemanticsLabel(RegExp(r'^2026/11/11（三）'));
+    Finder december() => find.bySemanticsLabel(RegExp(r'^2026/12/16（三）'));
+    Finder october() => find.bySemanticsLabel(RegExp(r'^2026/10/14（三）'));
+    Offset middle(WidgetTester tester) => tester.getCenter(november());
+
+    appTest('a quick short flick changes month, in the direction of the flick', (tester) async {
+      await pumpApp(tester);
+      // 60 dp at 1000 dp a second: far from half the width, but a flick.
+      await tester.flingFrom(middle(tester), const Offset(-60, 0), 1000);
+      await settle(tester);
+      expect(december(), findsOneWidget);
+      await tester.flingFrom(tester.getCenter(december()), const Offset(60, 0), 1000);
+      await settle(tester);
+      expect(november(), findsOneWidget);
+      await tester.flingFrom(tester.getCenter(november()), const Offset(60, 0), 1000);
+      await settle(tester);
+      expect(october(), findsOneWidget);
+    });
+
+    appTest('a slow short drag springs back; a slow drag past half the width changes month', (tester) async {
+      await pumpApp(tester);
+      final width = tester.view.physicalSize.width / tester.view.devicePixelRatio;
+      // Slow (finger stops before letting go), a third of the width: back to November.
+      final g = await tester.startGesture(middle(tester));
+      for (var i = 0; i < 10; i++) {
+        await g.moveBy(Offset(-width / 30, 0));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      await tester.pump(const Duration(milliseconds: 300));
+      await g.up();
+      await settle(tester);
+      expect(november(), findsOneWidget);
+      // Slow, past half: December.
+      final g2 = await tester.startGesture(middle(tester));
+      for (var i = 0; i < 20; i++) {
+        await g2.moveBy(Offset(-width / 30, 0));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      await tester.pump(const Duration(milliseconds: 300));
+      await g2.up();
+      await settle(tester);
+      expect(december(), findsOneWidget);
+    });
+
+    appTest('a quick flick that barely moves (a tap that slipped) changes nothing', (tester) async {
+      await pumpApp(tester);
+      await tester.flingFrom(middle(tester), const Offset(-15, 0), 1000);
+      await settle(tester);
+      expect(november(), findsOneWidget);
+    });
+  });
+
+  appTest('turning a cloud switch on says it is syncing until the upload is done, then that it is done',
+      (tester) async {
+    GoogleSignInPlatform.instance = FakeGoogle();
+    final cloud = FakeCloud();
+    final gate = Completer<void>();
+    cloud.beforeList = () => gate.future;
+    await pumpApp(tester, signedIn: true, overrides: [syncWith(cloud)]);
+    await tester.tap(find.byTooltip('更多'));
+    await settle(tester);
+    await tester.tap(find.text('App 設定'));
+    await settle(tester);
+    await tester.tap(find.text('筆記與雲端同步'));
+    await settle(tester);
+    expect(find.text('正在同步筆記，請稍候，不要關閉 App'), findsOneWidget);
+    await tester.runAsync(() async {
+      gate.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await settle(tester);
+    expect(find.text('正在同步筆記，請稍候，不要關閉 App'), findsNothing);
+    expect(find.text('同步完成'), findsOneWidget);
+  });
+
+  appTest('字體設定 shows each font\'s source and licence statement on its row, installed or not', (tester) async {
+    // The statement the CNS11643 font site asks products to show for its fonts.
+    const source = '來源：數位發展部，CNS11643中文標準交換碼全字庫網站，https://www.cns11643.gov.tw';
+    const notice = 'Copyright 2021 The Example Project Authors\nSIL Open Font License 1.1';
+    final fonts = Directory('${images.path}/fonts')..createSync();
+    File('${fonts.path}/2.otf').writeAsBytesSync([0]); // font 2 is installed
+    final store = await pumpApp(tester, overrides: [fontManagerProvider.overrideWithValue(FontManager(fonts))]);
+    await tester.runAsync(() => store.setSetting(
+        CheckKeys.fonts,
+        jsonEncode({
+          'version': '20261124000000',
+          'content': {
+            'fonts': [
+              {'id': 1, 'name': '全字庫正楷體', 'sort': 1, 'licensed': true, 'attribution': source, 'font_bytes': 59056348, 'download_bytes': 41589465},
+              {'id': 2, 'name': '已安裝的字體', 'sort': 2, 'licensed': true, 'attribution': notice, 'font_bytes': 12000000},
+              {'id': 3, 'name': '沒有說明的字體', 'sort': 3, 'licensed': false, 'font_bytes': 9000000, 'download_bytes': 6000000},
+            ],
+          },
+        })));
+    await tester.tap(find.byTooltip('更多'));
+    await settle(tester);
+    await tester.tap(find.text('App 設定'));
+    await settle(tester);
+    await tester.dragUntilVisible(find.text('字體設定'), find.byType(ListView).last, const Offset(0, -200));
+    await settle(tester);
+    await tester.tap(find.text('字體設定'));
+    await settle(tester);
+
+    expect(find.text('已安裝字體（2）'), findsOneWidget);
+    expect(find.text('未安裝字體（2）'), findsOneWidget);
+    expect(find.text(source), findsOneWidget, reason: 'shown before installing, where the font is offered');
+    expect(find.text(notice), findsOneWidget, reason: 'and kept on the row once installed');
+    // A font without a statement gets no empty line: only the two statements are on the page.
+    expect(find.textContaining('來源'), findsOneWidget);
+    expect(find.textContaining('Copyright'), findsOneWidget);
+    // The rest of each row is as before.
+    expect(find.text('有授權'), findsNWidgets(2));
+    expect(find.text('未確認授權'), findsOneWidget);
+    expect(find.byTooltip('安裝字體'), findsNWidgets(2));
+    expect(find.byTooltip('刪除字體'), findsOneWidget);
+  });
+
+  group('videos', () {
+    late FakeVideoPlatform phone;
+    late FakeVideoPlayerPlatform player;
+    const short = PickedVideo(uri: 'content://picker/short', durationMs: 83000, width: 1920, height: 1080);
+    const long = PickedVideo(uri: 'content://picker/long', durationMs: 600000, width: 1920, height: 1080);
+
+    setUp(() {
+      phone = FakeVideoPlatform();
+      player = FakeVideoPlayerPlatform();
+      VideoPlayerPlatform.instance = player;
+    });
+
+    Override videosWith() =>
+        videoServiceProvider.overrideWith((ref) => VideoService(ref.watch(storeProvider), platform: phone));
+
+    /// The toolbar is one row that scrolls sideways; 「加上影片」 is near its end.
+    Future<void> tapAddVideo(WidgetTester tester) async {
+      final button = find.byIcon(Icons.videocam_outlined);
+      await tester.scrollUntilVisible(button, 120,
+          scrollable: find.descendant(of: find.byType(NoteToolbar), matching: find.byType(Scrollable)));
+      await tester.ensureVisible(button);
+      await tester.pump();
+      await tester.tap(button);
+      await settle(tester);
+    }
+
+    /// Opens a new note for 11/11 and presses 「加上影片」.
+    Future<Store> pressAddVideo(WidgetTester tester) async {
+      final store = await pumpApp(tester, overrides: [videosWith()]);
+      await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），沒有筆記$')));
+      await settle(tester);
+      await tester.enterText(find.widgetWithText(TextField, '標題'), '有影片的一天');
+      await tapAddVideo(tester);
+      return store;
+    }
+
+    Future<String> savedBody(WidgetTester tester, Store store) async =>
+        (await tester.runAsync(() => store.noteOn(const Day(2026, 11, 11))))!.body;
+
+    appTest('a video of two minutes or less is shrunk right away and shows as its cover with its length', (tester) async {
+      phone.picked = short;
+      final store = await pressAddVideo(tester);
+      expect(find.byType(VideoTrimPage), findsNothing);
+      expect(find.text('正在處理影片'), findsNothing, reason: 'the dialog closes when the work is done');
+      expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
+      expect(find.text('1:23'), findsOneWidget);
+      expect((phone.startMs, phone.endMs, phone.height), (null, null, 608));
+
+      await tester.tap(find.text('儲存'));
+      await settle(tester);
+      expect(find.text('編輯'), findsOneWidget);
+      expect(find.text('1:23'), findsOneWidget, reason: 'still there when viewing');
+      final body = await savedBody(tester, store);
+      final id = NoteBody.videoIds(body).single;
+      expect(await tester.runAsync(() => store.videoFile(id).exists()), isTrue);
+      expect(await tester.runAsync(() => store.imageFile(NoteBody.imageIds(body).single).exists()), isTrue);
+    });
+
+    appTest('a longer video goes through the trim screen; the chosen part is what gets stored', (tester) async {
+      phone.picked = long;
+      final store = await pumpApp(tester, overrides: [videosWith()]);
+      await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），沒有筆記$')));
+      await settle(tester);
+      await tester.enterText(find.widgetWithText(TextField, '標題'), '長影片');
+      await tapAddVideo(tester);
+
+      expect(find.byType(VideoTrimPage), findsOneWidget);
+      expect(find.textContaining('這段影片長 10:00，筆記裡的影片最長 2:00'), findsOneWidget);
+      expect(find.text('留下的長度：2:00'), findsOneWidget);
+      expect(phone.out, isNull, reason: 'nothing is shrunk before the part is chosen');
+      expect(player.opened.single.uri, 'content://picker/long', reason: 'the preview plays the original where it is');
+
+      // One second later at both ends: start first (the part gets shorter), then the end.
+      await tester.tap(find.byTooltip('開始往後 1 秒'));
+      await tester.pump();
+      expect(find.text('留下的長度：1:59'), findsOneWidget);
+      await tester.tap(find.byTooltip('結束往後 1 秒'));
+      await tester.pump();
+      expect(find.text('留下的長度：2:00'), findsOneWidget);
+      await tester.tap(find.text('確定'));
+      await settle(tester);
+
+      expect(find.byType(VideoTrimPage), findsNothing);
+      expect((phone.startMs, phone.endMs), (1000, 121000));
+      expect(find.text('2:00'), findsOneWidget);
+      await tester.tap(find.text('儲存'));
+      await settle(tester);
+      expect(NoteBody.videoIds(await savedBody(tester, store)), hasLength(1));
+    });
+
+    appTest('backing out of the trim screen adds nothing', (tester) async {
+      phone.picked = long;
+      await pressAddVideo(tester);
+      await tester.tap(find.descendant(of: find.byType(VideoTrimPage), matching: find.text('取消')));
+      await settle(tester);
+      expect(find.byType(VideoTrimPage), findsNothing);
+      expect(phone.out, isNull);
+      expect(find.byIcon(Icons.play_arrow_rounded), findsNothing);
+      expect(find.text('儲存'), findsOneWidget, reason: 'back in the editor');
+    });
+
+    appTest('the work can be cancelled from its dialog, and then nothing is added', (tester) async {
+      phone
+        ..picked = short
+        ..hold = Completer<void>();
+      final store = await pressAddVideo(tester);
+      expect(find.text('正在處理影片'), findsOneWidget);
+      expect(find.text('40%'), findsOneWidget);
+      // The buttons behind the dialog are off while it works.
+      expect(tester.widget<ButtonStyleButton>(find.widgetWithText(FilledButton, '儲存')).onPressed, isNull);
+
+      await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.text('取消')));
+      await settle(tester);
+      expect(phone.cancels, 1);
+      expect(find.text('正在處理影片'), findsNothing);
+      expect(find.byIcon(Icons.play_arrow_rounded), findsNothing);
+      expect(find.text('加入影片沒有成功，請再試一次'), findsNothing, reason: 'cancelling is not a failure');
+      expect(tester.widget<ButtonStyleButton>(find.widgetWithText(FilledButton, '儲存')).onPressed, isNotNull);
+      expect(await tester.runAsync(() async => (await store.mediaRows()).length), 0);
+    });
+
+    appTest('a video the phone can\'t shrink says so and adds nothing', (tester) async {
+      phone
+        ..picked = short
+        ..failWith = const VideoProblem('ERROR_CODE_DECODING_FORMAT_UNSUPPORTED');
+      await pressAddVideo(tester);
+      expect(find.text('加入影片沒有成功，請再試一次'), findsOneWidget);
+      expect(find.byIcon(Icons.play_arrow_rounded), findsNothing);
+      expect(tester.widget<ButtonStyleButton>(find.widgetWithText(FilledButton, '儲存')).onPressed, isNotNull);
+    });
+
+    appTest('while an earlier video is still being shrunk, another can\'t be started', (tester) async {
+      phone.picked = short;
+      final store = await pumpApp(tester, overrides: [videosWith()]);
+      final videos = ProviderScope.containerOf(tester.element(find.byType(AllKnowNoteApp)), listen: false)
+          .read(videoServiceProvider);
+      // As if started from a screen that has since been left.
+      phone.hold = Completer<void>();
+      Future<VideoRef>? earlier;
+      await tester.runAsync(() async {
+        earlier = videos.add(short, const Size(1080, 2400));
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      });
+      await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/11（三），沒有筆記$')));
+      await settle(tester);
+      await tapAddVideo(tester);
+      expect(find.text('上一段影片還在處理，請稍後再試'), findsOneWidget);
+      expect(find.text('正在處理影片'), findsNothing);
+      phone.hold!.complete();
+      await tester.runAsync(() => earlier!);
+      expect(await tester.runAsync(() async => (await store.mediaRows()).length), 2);
+    });
+
+    appTest('backing out of the picker does nothing', (tester) async {
+      phone.picked = null;
+      await pressAddVideo(tester);
+      expect(phone.out, isNull);
+      expect(find.text('正在處理影片'), findsNothing);
+      expect(tester.widget<ButtonStyleButton>(find.widgetWithText(FilledButton, '儲存')).onPressed, isNotNull);
+    });
+
+    /// A saved note for 11/10 holding one video whose files are on the phone.
+    Future<(Store, VideoRef)> pumpWithVideoNote(WidgetTester tester) async {
+      const ref = VideoRef(id: 'v1', coverId: 'c1', width: 1080, height: 608, durationMs: 4000);
+      final body = jsonEncode([
+        {'insert': '看影片\n'},
+        {'insert': {NoteBody.videoType: ref.encode()}},
+        {'insert': '\n'},
+      ]);
+      final store = await pumpApp(tester,
+          notes: [NoteInput(day: const Day(2026, 11, 10), title: '有影片', body: body)], overrides: [videosWith()]);
+      await tester.runAsync(() async {
+        await store.videoFile(ref.id).create(recursive: true);
+        await store.imageFile(ref.coverId).create(recursive: true);
+        await store.addVideo(ref.id);
+        await store.addImage(ref.coverId);
+      });
+      await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/10（二），有筆記$')));
+      await settle(tester);
+      return (store, ref);
+    }
+
+    appTest('tapping the cover plays the video over the whole screen; the screen may turn, and stays on', (tester) async {
+      final orientations = <List<String>>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'SystemChrome.setPreferredOrientations') {
+          orientations.add((call.arguments as List).cast<String>());
+        }
+        return null;
+      });
+      addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+      final (store, ref) = await pumpWithVideoNote(tester);
+      expect(find.text('0:04'), findsOneWidget);
+      orientations.clear();
+
+      // The play mark lets touches through to the cover under it.
+      await tester.tap(find.byIcon(Icons.play_arrow_rounded), warnIfMissed: false);
+      await settle(tester);
+      expect(find.byType(VideoPlayerPage), findsOneWidget);
+      final sync = ProviderScope.containerOf(tester.element(find.byType(AllKnowNoteApp)), listen: false)
+          .read(syncEngineProvider);
+      expect(sync.playing, {ref.id}, reason: 'the sync must not delete the file under the player');
+      expect(player.opened.single.uri, Uri.file(store.videoFile(ref.id).path).toString());
+      expect(player.playing.values.single, isTrue, reason: 'starts playing by itself');
+      expect(orientations.last, contains('DeviceOrientation.landscapeLeft'));
+      expect(phone.screenOn.last, isTrue);
+      expect(find.byIcon(Icons.pause_rounded), findsOneWidget);
+
+      await tester.tap(find.byIcon(Icons.pause_rounded));
+      await settle(tester);
+      expect(player.playing.values.single, isFalse);
+      expect(phone.screenOn.last, isFalse, reason: 'a paused video lets the screen switch off as usual');
+
+      await tester.tap(find.byTooltip('返回'));
+      await settle(tester);
+      expect(find.byType(VideoPlayerPage), findsNothing);
+      expect(orientations.last, ['DeviceOrientation.portraitUp']);
+      expect(player.disposed, 1);
+      expect(sync.playing, isEmpty);
+      expect(find.text('編輯'), findsOneWidget, reason: 'back on the note');
+    });
+
+    appTest('a video that is only in the cloud says what it takes to play it', (tester) async {
+      final (store, ref) = await pumpWithVideoNote(tester);
+      await tester.runAsync(() => store.videoFile(ref.id).delete());
+      // The play mark lets touches through to the cover under it.
+      await tester.tap(find.byIcon(Icons.play_arrow_rounded), warnIfMissed: false);
+      await settle(tester);
+      expect(find.textContaining('登入 Google 帳號後才能播放這段影片'), findsOneWidget);
+      expect(player.opened, isEmpty);
+      await tester.tap(find.byTooltip('返回'));
+      await settle(tester);
+    });
+  });
+
+  group('an image in a note', () {
+    const id = 'i1';
+
+    /// How often the image's file was looked up.
+    var asked = 0;
+
+    /// The app on a saved note with one image. [lookUp] stands in for looking its file up, and [why] for
+    /// the reason when there is none.
+    Future<void> pumpWithImage(WidgetTester tester, Future<File?> Function(int time) lookUp, {Fetched? why}) async {
+      asked = 0;
+      final body = jsonEncode([
+        {'insert': '有圖\n'},
+        {'insert': {NoteBody.imageType: const ImageRef(id, 1080, 608).encode()}},
+        {'insert': '\n'},
+      ]);
+      await pumpApp(tester, notes: [
+        NoteInput(day: const Day(2026, 11, 10), title: '有圖', body: body)
+      ], overrides: [
+        syncEngineProvider.overrideWith((ref) => _ImagesFrom((_) => lookUp(++asked),
+            store: ref.watch(storeProvider), auth: ref.watch(authServiceProvider), cloud: ({required interactive}) => FakeCloud())
+          ..notHad.addAll({id: ?why})),
+      ]);
+      await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/10（二），有筆記$')));
+      await settle(tester);
+    }
+
+    Finder drawn() => find.byWidgetPredicate((w) => w is RawImage && w.image != null);
+
+    // The sync deletes an uploaded image from the phone, and Android may clear the cache, at any moment.
+    appTest('whose file was gone before it was drawn is looked up again by itself, under the same name too',
+        (tester) async {
+      final file = File('${images.path}/shown.png');
+      await pumpWithImage(tester, (time) async {
+        if (time > 1) await file.writeAsBytes(FakeVideoPlatform.frameBytes);
+        return file;
+      });
+      expect(asked, 2);
+      expect(drawn(), findsOneWidget);
+      expect(find.textContaining('無法顯示'), findsNothing);
+    });
+
+    appTest('that can\'t be drawn says so after one more look, and a tap tries again', (tester) async {
+      final file = File('${images.path}/broken.png');
+      await pumpWithImage(tester, (_) async => file..writeAsStringSync('not an image'));
+      expect(asked, 2);
+      expect(find.textContaining('無法顯示這張圖片'), findsOneWidget);
+      file.writeAsBytesSync(FakeVideoPlatform.frameBytes);
+      // Not through the lookup above, which would break the file again.
+      final engine = ProviderScope.containerOf(tester.element(find.byType(AllKnowNoteApp)), listen: false)
+          .read(syncEngineProvider) as _ImagesFrom;
+      engine.find = (_) async => file;
+      await tester.tap(find.textContaining('無法顯示這張圖片'));
+      await settle(tester);
+      expect(drawn(), findsOneWidget);
+    });
+
+    // The sync may have deleted the file since: it is still in memory, and needs no network.
+    appTest('opens full screen as it is shown, even when its file is gone by now', (tester) async {
+      final file = File('${images.path}/shown.png')..writeAsBytesSync(FakeVideoPlatform.frameBytes);
+      await pumpWithImage(tester, (time) async => time == 1 ? file : null);
+      file.deleteSync();
+      await tester.tap(drawn());
+      await settle(tester);
+      expect(find.widgetWithText(AppBar, '圖片'), findsOneWidget);
+      expect(find.descendant(of: find.byType(InteractiveViewer), matching: drawn()), findsOneWidget);
+      expect(asked, 1);
+      // A tap there is for zooming: it opens nothing more.
+      await tester.tap(find.descendant(of: find.byType(InteractiveViewer), matching: drawn()));
+      await settle(tester);
+      expect(find.widgetWithText(AppBar, '圖片'), findsOneWidget);
+      await tester.tap(find.byTooltip('關閉'));
+      await settle(tester);
+      expect(find.text('編輯'), findsOneWidget);
+    });
+
+    for (final (why, says) in const [
+      (null, '需要網路才能顯示'),
+      (Fetched.unreachable, '需要網路才能顯示'),
+      (Fetched.gone, '在雲端硬碟裡找不到這張圖片'),
+      (Fetched.signedOut, '登入 Google 帳號後才能顯示'),
+      (Fetched.otherAccount, '在另一個 Google 帳號的雲端硬碟裡'),
+      (Fetched.noPermission, '需要雲端硬碟的權限'),
+      (Fetched.noRoom, '手機的空間不足'),
+    ]) {
+      appTest('that can\'t be had (${why?.name}) says what would help', (tester) async {
+        await pumpWithImage(tester, (_) async => null, why: why);
+        expect(find.textContaining(says), findsOneWidget);
+      });
+    }
+
+    appTest('opened full screen when neither memory nor the cloud has it: says what would help', (tester) async {
+      final file = File('${images.path}/shown.png')..writeAsBytesSync(FakeVideoPlatform.frameBytes);
+      await pumpWithImage(tester, (time) async => time == 1 ? file : null);
+      final page = tester.widget<RawImage>(drawn());
+      expect(page.image, isNotNull);
+      file.deleteSync();
+      imageCache
+        ..clear()
+        ..clearLiveImages();
+      await tester.tap(drawn());
+      await settle(tester);
+      expect(find.descendant(of: find.byType(InteractiveViewer), matching: find.textContaining('需要網路才能顯示')),
+          findsOneWidget);
+    });
+
+    appTest('taken out while editing: the one after it goes on showing its own picture', (tester) async {
+      final files = {
+        for (final name in ['i1', 'i2'])
+          name: File('${images.path}/$name.png')..writeAsBytesSync(FakeVideoPlatform.frameBytes),
+      };
+      Map<String, Object> image(String name) =>
+          {'insert': {NoteBody.imageType: ImageRef(name, 1080, 608).encode()}};
+      await pumpApp(tester, notes: [
+        NoteInput(
+            day: const Day(2026, 11, 10),
+            title: '兩張圖',
+            body: jsonEncode([image('i1'), image('i2'), {'insert': '\n'}]))
+      ], overrides: [
+        syncEngineProvider.overrideWith((ref) => _ImagesFrom((name) async => files[name],
+            store: ref.watch(storeProvider), auth: ref.watch(authServiceProvider), cloud: ({required interactive}) => FakeCloud())),
+      ]);
+      await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/10（二），有筆記$')));
+      await settle(tester);
+      await tester.tap(find.text('編輯'));
+      await settle(tester);
+      List<String> shown() => [
+            for (final w in tester.widgetList<Image>(find.descendant(of: find.byType(QuillEditor), matching: find.byType(Image))))
+              (w.image as FileImage).file.uri.pathSegments.last,
+          ];
+      expect(shown(), ['i1.png', 'i2.png']);
+      tester.widget<QuillEditor>(find.byType(QuillEditor)).controller
+          .replaceText(0, 1, '', const TextSelection.collapsed(offset: 0));
+      await settle(tester);
+      expect(shown(), ['i2.png']);
+    });
+  });
+
+  appTest('turning off the cloud switch for images says what the cloud didn\'t have any more', (tester) async {
+    await pumpApp(tester, signedIn: true, settings: {
+      SyncKeys.media: '1'
+    }, overrides: [
+      syncEngineProvider.overrideWith((ref) => _TwoMissing(
+          store: ref.watch(storeProvider), auth: ref.watch(authServiceProvider), cloud: ({required interactive}) => FakeCloud())),
+    ]);
+    await tester.tap(find.byTooltip('更多'));
+    await settle(tester);
+    await tester.tap(find.text('App 設定'));
+    await settle(tester);
+    await tester.tap(find.widgetWithText(SwitchListTile, '圖片與影片存到雲端'));
+    await settle(tester);
+    expect(find.textContaining('只有 2 個在雲端硬碟裡找不到'), findsOneWidget);
+  });
+
+  for (final on in [true, false]) {
+    appTest('signing out ${on ? 'says what becomes of the images in the cloud' : 'with nothing in the cloud just asks'}',
+        (tester) async {
+      await pumpApp(tester, signedIn: true, settings: {if (on) SyncKeys.media: '1'});
+      await tester.tap(find.byType(CircleAvatar));
+      await settle(tester);
+      await tester.tap(find.text('登出'));
+      await settle(tester);
+      expect(find.textContaining('要登出嗎？手機上的筆記會保留。'), findsOneWidget);
+      expect(find.textContaining('要再登入才能下載來看'), on ? findsOneWidget : findsNothing);
+      await tester.tap(find.text('取消'));
+      await settle(tester);
+    });
+  }
+
+  appTest('turning it off says so, not what an earlier sync had failed of', (tester) async {
+    await pumpApp(tester, signedIn: true, settings: {
+      SyncKeys.media: '1'
+    }, overrides: [
+      syncEngineProvider.overrideWith((ref) => _TwoMissing(
+          store: ref.watch(storeProvider), auth: ref.watch(authServiceProvider), cloud: ({required interactive}) => FakeCloud())
+        ..missing = 0
+        ..state = SyncState.error
+        ..lastError = '無法連上 Google 雲端硬碟，請確認網路後再試'),
+    ]);
+    await tester.tap(find.byTooltip('更多'));
+    await settle(tester);
+    await tester.tap(find.text('App 設定'));
+    await settle(tester);
+    await tester.tap(find.widgetWithText(SwitchListTile, '圖片與影片存到雲端'));
+    await settle(tester);
+    expect(find.text('已關閉，圖片與影片都在手機上了'), findsOneWidget);
+    expect(find.textContaining('無法連上'), findsNothing);
+  });
+
+  for (final (page, name, settings, shows) in [
+    ('the main screen', '小明', const <String, String>{}, '小明的筆記'),
+    ('the first-launch page', null, const <String, String>{}, '設定名字'),
+    ('the forced-update page', '小明', const {CheckKeys.forceMin: '9.0.0'}, '請更新全知筆記'),
+  ]) {
+    appTest('returning to the app on $page checks for temporary files that are over', (tester) async {
+      late _CountingHousekeeping housekeeping;
+      await pumpApp(tester, name: name, settings: settings, overrides: [
+        appVersionProvider.overrideWithValue('2.0.0'),
+        housekeepingProvider.overrideWith((ref) => housekeeping = _CountingHousekeeping(
+            store: ref.watch(storeProvider),
+            fonts: ref.watch(fontManagerProvider),
+            diagnostics: ref.watch(diagnosticsProvider))),
+      ]);
+      expect(find.text(shows), findsOneWidget);
+      // Leaving the app and coming back, in the order a phone sends it.
+      for (final state in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      await settle(tester);
+      expect(housekeeping.returns, 1);
+    });
+  }
+
+  appTest('something a newer app put in a note shows as a notice and survives editing', (tester) async {
+    final body = jsonEncode([
+      {'insert': '前面\n'},
+      {'insert': {'note_hologram': '{"id":"h1"}'}},
+      {'insert': '\n'},
+    ]);
+    final store =
+        await pumpApp(tester, notes: [NoteInput(day: const Day(2026, 11, 10), title: '未來', body: body)]);
+    await tester.tap(find.bySemanticsLabel(RegExp(r'^2026/11/10（二），有筆記$')));
+    await settle(tester);
+    expect(find.text('這裡的內容要更新 App 才能顯示'), findsOneWidget);
+    await tester.tap(find.text('編輯'));
+    await settle(tester);
+    await tester.enterText(find.widgetWithText(TextField, '標題'), '未來改過');
+    await tester.tap(find.text('儲存'));
+    await settle(tester);
+    final saved = await tester.runAsync(() => store.noteOn(const Day(2026, 11, 10)));
+    expect(saved!.title, '未來改過');
+    expect(saved.body, contains('note_hologram'));
+  });
+}
+
+/// testWidgets plus the drift clean-up: drift schedules a zero-length timer when its streams are
+/// cancelled, so the app is unmounted and that timer run inside the test, then the database closed.
+void appTest(String description, Future<void> Function(WidgetTester tester) body) {
+  testWidgets(description, (tester) async {
+    await body(tester);
+    final store = ProviderScope.containerOf(tester.element(find.byType(AllKnowNoteApp)), listen: false).read(storeProvider);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 10));
+    await tester.runAsync(store.db.close);
+  });
+}
+
+/// Pumps frames while letting real async work (the database) finish.
+Future<void> settle(WidgetTester tester) async {
+  for (var i = 0; i < 20; i++) {
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+  await tester.pumpAndSettle(
+    const Duration(milliseconds: 100),
+    EnginePhase.sendSemanticsUpdate,
+    const Duration(seconds: 5),
+  );
+}
+
+/// A sync engine whose images are looked up by [find].
+class _ImagesFrom extends SyncEngine {
+  _ImagesFrom(this.find, {required super.store, required super.auth, required super.cloud});
+
+  Future<File?> Function(String id) find;
+
+  @override
+  Future<File?> resolveImage(String id) => find(id);
+}
+
+/// A sync engine that finds two files missing in the cloud when the switch is turned off.
+class _TwoMissing extends SyncEngine {
+  _TwoMissing({required super.store, required super.auth, required super.cloud});
+
+  var missing = 2;
+
+  @override
+  Future<int> setMediaOn(bool on) async => missing;
+}
+
+class _CountingHousekeeping extends Housekeeping {
+  _CountingHousekeeping({required super.store, required super.fonts, required super.diagnostics});
+
+  var returns = 0;
+
+  @override
+  Future<void> onReturn() async => returns++;
+}
+
+/// The phone's folders in tests: only the cache folder, at [cache].
+class _CacheFolder extends PathProviderPlatform {
+  _CacheFolder(this.cache);
+
+  final String cache;
+
+  @override
+  Future<String?> getTemporaryPath() async => cache;
+}
+
+/// The system file picker: hands over the file at [next], or nothing.
+class _FilePicker extends FilePickerPlatform {
+  String? next;
+
+  /// Several files picked at once; when set, it is what the picker hands over.
+  List<String>? all;
+
+  @override
+  Future<List<PlatformFile>> pickFiles({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    int compressionQuality = 0,
+    AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async => [for (final path in all ?? [?next]) _PickedFile(path)];
+}
+
+final class _PickedFile extends PlatformFile {
+  _PickedFile(this._path);
+
+  final String _path;
+
+  @override
+  String get name => p.basename(_path);
+
+  @override
+  Uri get uri => Uri.file(_path);
+
+  @override
+  XFile get xFile => XFile(_path);
+
+  @override
+  int? lengthSync() => File(_path).lengthSync();
+
+  @override
+  Future<int?> length() => File(_path).length();
+
+  @override
+  Future<Uint8List> readAsBytes() => File(_path).readAsBytes();
+
+  @override
+  Stream<Uint8List> readAsByteStream() => File(_path).openRead().map(Uint8List.fromList);
+}
+
+/// No real Google in tests; counts silent sign-in attempts, which the app must never make on launch.
+class _NoGooglePlatform extends GoogleSignInPlatform with MockPlatformInterfaceMixin {
+  int lightweightCalls = 0;
+
+  @override
+  Future<void> init(InitParameters params) async {}
+
+  @override
+  Future<AuthenticationResults?>? attemptLightweightAuthentication(AttemptLightweightAuthenticationParameters params) {
+    lightweightCalls++;
+    return Future.value(null);
+  }
+
+  @override
+  bool supportsAuthenticate() => true;
+
+  @override
+  Future<AuthenticationResults> authenticate(AuthenticateParameters params) => throw UnimplementedError();
+
+  @override
+  bool authorizationRequiresUserInteraction() => false;
+
+  @override
+  Future<ClientAuthorizationTokenData?> clientAuthorizationTokensForScopes(
+    ClientAuthorizationTokensForScopesParameters params,
+  ) async => null;
+
+  @override
+  Future<ServerAuthorizationTokenData?> serverAuthorizationTokensForScopes(
+    ServerAuthorizationTokensForScopesParameters params,
+  ) async => null;
+
+  @override
+  Future<void> clearAuthorizationToken(ClearAuthorizationTokenParams params) async {}
+
+  @override
+  Future<void> signOut(SignOutParams params) async {}
+
+  @override
+  Future<void> disconnect(DisconnectParams params) async {}
+}
+
+class _FakeLauncher extends UrlLauncherPlatform with MockPlatformInterfaceMixin {
+  final opened = <String>[];
+
+  @override
+  LinkDelegate? get linkDelegate => null;
+
+  @override
+  Future<bool> launchUrl(String url, LaunchOptions options) async {
+    opened.add(url);
+    return true;
+  }
+}
