@@ -107,6 +107,10 @@ extension StoreMedia on Store {
   /// kept: the editor may hold a just-added one that isn't in a draft yet. Files in the cache that
   /// nothing uses go too, however new they are. The cloud's copies aren't touched (SyncEngine).
   ///
+  /// ★ One that a text in the cloud names although it never went up itself stays for [Timing.cacheKeep]
+  ///   after its last use. Another phone may have changed that text at the same time and keep it as a
+  ///   conflict copy, and this is the only copy of the file anywhere.
+  ///
   /// ★ Not for a moment when a note may be open for editing (returning to the app, a sync pass, the end
   ///   of an import): a picture taken out of the text is in no draft any more, but undo can still bring
   ///   it back. With [onlyOld] it is safe then too: it leaves everything that was added or looked at
@@ -128,6 +132,13 @@ extension StoreMedia on Store {
     }
     final cached = await _mediaIn(cacheDir);
     final keep = (await mediaInUse()).keys.toSet();
+    final wanted = [
+      for (final r in await (db.select(db.media)..where((t) => t.unusedAt.isNotNull())).get())
+        if (keep.contains(r.id)) r.id,
+    ];
+    if (wanted.isNotEmpty) {
+      await (db.update(db.media)..where((t) => t.id.isIn(wanted))).write(const MediaCompanion(unusedAt: Value(null)));
+    }
     for (final (file, modified) in files) {
       try {
         if (file.path.endsWith('.part')) {
@@ -137,6 +148,7 @@ extension StoreMedia on Store {
         }
         final id = _parse(file)?.id;
         if (id == null || keep.contains(id) || modified.isAfter(cutoff)) continue;
+        if (await _onlyCopyOfNamed(id)) continue;
         await file.delete();
         // ★ Whether the cloud has it is asked in the statement itself: an upload may be writing that into
         //   the row right now.
@@ -152,6 +164,19 @@ extension StoreMedia on Store {
       if (onlyOld && !await isDue(f)) continue;
       await deleteIfThere(file);
     }
+  }
+
+  /// Whether an unused file has to wait, see [cleanupMedia]; the wait starts when this is first asked.
+  Future<bool> _onlyCopyOfNamed(String id) async {
+    final row = await mediaRow(id);
+    if (row == null || !row.named || row.cloudFileId != null) return false;
+    final now = DateTime.now();
+    if (row.unusedAt case final since?) {
+      return now.difference(DateTime.fromMillisecondsSinceEpoch(since)).abs() < Timing.cacheKeep;
+    }
+    await (db.update(db.media)..where((t) => t.id.equals(id)))
+        .write(MediaCompanion(unusedAt: Value(now.millisecondsSinceEpoch)));
+    return true;
   }
 
   /// Deletes what downloads left in the cache folder that the app was closed during.

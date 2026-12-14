@@ -170,6 +170,7 @@ void main() {
       for (var i = 0; i < 2; i++) {
         clock = clock.add(const Duration(days: 1));
         for (final p in phones) {
+          await p.store.cleanupMedia();
           await p.later(const Duration(days: 8));
           await p.store.cleanupMedia();
           await p.sync.syncNow();

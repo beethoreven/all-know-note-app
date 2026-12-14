@@ -2169,6 +2169,30 @@ class $MediaTable extends Media with TableInfo<$MediaTable, MediaRow> {
     type: DriftSqlType.int,
     requiredDuringInsert: true,
   );
+  static const VerificationMeta _namedMeta = const VerificationMeta('named');
+  @override
+  late final GeneratedColumn<bool> named = GeneratedColumn<bool>(
+    'named',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("named" IN (0, 1))',
+    ),
+    defaultValue: const Constant(false),
+  );
+  static const VerificationMeta _unusedAtMeta = const VerificationMeta(
+    'unusedAt',
+  );
+  @override
+  late final GeneratedColumn<int> unusedAt = GeneratedColumn<int>(
+    'unused_at',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
   @override
   List<GeneratedColumn> get $columns => [
     id,
@@ -2178,6 +2202,8 @@ class $MediaTable extends Media with TableInfo<$MediaTable, MediaRow> {
     cloudFileId,
     cloudMd5,
     createdAt,
+    named,
+    unusedAt,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -2241,6 +2267,18 @@ class $MediaTable extends Media with TableInfo<$MediaTable, MediaRow> {
     } else if (isInserting) {
       context.missing(_createdAtMeta);
     }
+    if (data.containsKey('named')) {
+      context.handle(
+        _namedMeta,
+        named.isAcceptableOrUnknown(data['named']!, _namedMeta),
+      );
+    }
+    if (data.containsKey('unused_at')) {
+      context.handle(
+        _unusedAtMeta,
+        unusedAt.isAcceptableOrUnknown(data['unused_at']!, _unusedAtMeta),
+      );
+    }
     return context;
   }
 
@@ -2278,6 +2316,14 @@ class $MediaTable extends Media with TableInfo<$MediaTable, MediaRow> {
         DriftSqlType.int,
         data['${effectivePrefix}created_at'],
       )!,
+      named: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}named'],
+      )!,
+      unusedAt: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}unused_at'],
+      ),
     );
   }
 
@@ -2297,6 +2343,12 @@ class MediaRow extends DataClass implements Insertable<MediaRow> {
   final String? cloudFileId;
   final String? cloudMd5;
   final int createdAt;
+
+  /// A text that names the file went to the cloud, before the file itself did or not.
+  final bool named;
+
+  /// Since when such a file, never uploaded, has no use here (Store.cleanupMedia).
+  final int? unusedAt;
   const MediaRow({
     required this.id,
     required this.kind,
@@ -2305,6 +2357,8 @@ class MediaRow extends DataClass implements Insertable<MediaRow> {
     this.cloudFileId,
     this.cloudMd5,
     required this.createdAt,
+    required this.named,
+    this.unusedAt,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -2320,6 +2374,10 @@ class MediaRow extends DataClass implements Insertable<MediaRow> {
       map['cloud_md5'] = Variable<String>(cloudMd5);
     }
     map['created_at'] = Variable<int>(createdAt);
+    map['named'] = Variable<bool>(named);
+    if (!nullToAbsent || unusedAt != null) {
+      map['unused_at'] = Variable<int>(unusedAt);
+    }
     return map;
   }
 
@@ -2336,6 +2394,10 @@ class MediaRow extends DataClass implements Insertable<MediaRow> {
           ? const Value.absent()
           : Value(cloudMd5),
       createdAt: Value(createdAt),
+      named: Value(named),
+      unusedAt: unusedAt == null && nullToAbsent
+          ? const Value.absent()
+          : Value(unusedAt),
     );
   }
 
@@ -2352,6 +2414,8 @@ class MediaRow extends DataClass implements Insertable<MediaRow> {
       cloudFileId: serializer.fromJson<String?>(json['cloudFileId']),
       cloudMd5: serializer.fromJson<String?>(json['cloudMd5']),
       createdAt: serializer.fromJson<int>(json['createdAt']),
+      named: serializer.fromJson<bool>(json['named']),
+      unusedAt: serializer.fromJson<int?>(json['unusedAt']),
     );
   }
   @override
@@ -2365,6 +2429,8 @@ class MediaRow extends DataClass implements Insertable<MediaRow> {
       'cloudFileId': serializer.toJson<String?>(cloudFileId),
       'cloudMd5': serializer.toJson<String?>(cloudMd5),
       'createdAt': serializer.toJson<int>(createdAt),
+      'named': serializer.toJson<bool>(named),
+      'unusedAt': serializer.toJson<int?>(unusedAt),
     };
   }
 
@@ -2376,6 +2442,8 @@ class MediaRow extends DataClass implements Insertable<MediaRow> {
     Value<String?> cloudFileId = const Value.absent(),
     Value<String?> cloudMd5 = const Value.absent(),
     int? createdAt,
+    bool? named,
+    Value<int?> unusedAt = const Value.absent(),
   }) => MediaRow(
     id: id ?? this.id,
     kind: kind ?? this.kind,
@@ -2384,6 +2452,8 @@ class MediaRow extends DataClass implements Insertable<MediaRow> {
     cloudFileId: cloudFileId.present ? cloudFileId.value : this.cloudFileId,
     cloudMd5: cloudMd5.present ? cloudMd5.value : this.cloudMd5,
     createdAt: createdAt ?? this.createdAt,
+    named: named ?? this.named,
+    unusedAt: unusedAt.present ? unusedAt.value : this.unusedAt,
   );
   MediaRow copyWithCompanion(MediaCompanion data) {
     return MediaRow(
@@ -2396,6 +2466,8 @@ class MediaRow extends DataClass implements Insertable<MediaRow> {
           : this.cloudFileId,
       cloudMd5: data.cloudMd5.present ? data.cloudMd5.value : this.cloudMd5,
       createdAt: data.createdAt.present ? data.createdAt.value : this.createdAt,
+      named: data.named.present ? data.named.value : this.named,
+      unusedAt: data.unusedAt.present ? data.unusedAt.value : this.unusedAt,
     );
   }
 
@@ -2408,14 +2480,25 @@ class MediaRow extends DataClass implements Insertable<MediaRow> {
           ..write('hasLocal: $hasLocal, ')
           ..write('cloudFileId: $cloudFileId, ')
           ..write('cloudMd5: $cloudMd5, ')
-          ..write('createdAt: $createdAt')
+          ..write('createdAt: $createdAt, ')
+          ..write('named: $named, ')
+          ..write('unusedAt: $unusedAt')
           ..write(')'))
         .toString();
   }
 
   @override
-  int get hashCode =>
-      Object.hash(id, kind, ext, hasLocal, cloudFileId, cloudMd5, createdAt);
+  int get hashCode => Object.hash(
+    id,
+    kind,
+    ext,
+    hasLocal,
+    cloudFileId,
+    cloudMd5,
+    createdAt,
+    named,
+    unusedAt,
+  );
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -2426,7 +2509,9 @@ class MediaRow extends DataClass implements Insertable<MediaRow> {
           other.hasLocal == this.hasLocal &&
           other.cloudFileId == this.cloudFileId &&
           other.cloudMd5 == this.cloudMd5 &&
-          other.createdAt == this.createdAt);
+          other.createdAt == this.createdAt &&
+          other.named == this.named &&
+          other.unusedAt == this.unusedAt);
 }
 
 class MediaCompanion extends UpdateCompanion<MediaRow> {
@@ -2437,6 +2522,8 @@ class MediaCompanion extends UpdateCompanion<MediaRow> {
   final Value<String?> cloudFileId;
   final Value<String?> cloudMd5;
   final Value<int> createdAt;
+  final Value<bool> named;
+  final Value<int?> unusedAt;
   final Value<int> rowid;
   const MediaCompanion({
     this.id = const Value.absent(),
@@ -2446,6 +2533,8 @@ class MediaCompanion extends UpdateCompanion<MediaRow> {
     this.cloudFileId = const Value.absent(),
     this.cloudMd5 = const Value.absent(),
     this.createdAt = const Value.absent(),
+    this.named = const Value.absent(),
+    this.unusedAt = const Value.absent(),
     this.rowid = const Value.absent(),
   });
   MediaCompanion.insert({
@@ -2456,6 +2545,8 @@ class MediaCompanion extends UpdateCompanion<MediaRow> {
     this.cloudFileId = const Value.absent(),
     this.cloudMd5 = const Value.absent(),
     required int createdAt,
+    this.named = const Value.absent(),
+    this.unusedAt = const Value.absent(),
     this.rowid = const Value.absent(),
   }) : id = Value(id),
        kind = Value(kind),
@@ -2469,6 +2560,8 @@ class MediaCompanion extends UpdateCompanion<MediaRow> {
     Expression<String>? cloudFileId,
     Expression<String>? cloudMd5,
     Expression<int>? createdAt,
+    Expression<bool>? named,
+    Expression<int>? unusedAt,
     Expression<int>? rowid,
   }) {
     return RawValuesInsertable({
@@ -2479,6 +2572,8 @@ class MediaCompanion extends UpdateCompanion<MediaRow> {
       if (cloudFileId != null) 'cloud_file_id': cloudFileId,
       if (cloudMd5 != null) 'cloud_md5': cloudMd5,
       if (createdAt != null) 'created_at': createdAt,
+      if (named != null) 'named': named,
+      if (unusedAt != null) 'unused_at': unusedAt,
       if (rowid != null) 'rowid': rowid,
     });
   }
@@ -2491,6 +2586,8 @@ class MediaCompanion extends UpdateCompanion<MediaRow> {
     Value<String?>? cloudFileId,
     Value<String?>? cloudMd5,
     Value<int>? createdAt,
+    Value<bool>? named,
+    Value<int?>? unusedAt,
     Value<int>? rowid,
   }) {
     return MediaCompanion(
@@ -2501,6 +2598,8 @@ class MediaCompanion extends UpdateCompanion<MediaRow> {
       cloudFileId: cloudFileId ?? this.cloudFileId,
       cloudMd5: cloudMd5 ?? this.cloudMd5,
       createdAt: createdAt ?? this.createdAt,
+      named: named ?? this.named,
+      unusedAt: unusedAt ?? this.unusedAt,
       rowid: rowid ?? this.rowid,
     );
   }
@@ -2529,6 +2628,12 @@ class MediaCompanion extends UpdateCompanion<MediaRow> {
     if (createdAt.present) {
       map['created_at'] = Variable<int>(createdAt.value);
     }
+    if (named.present) {
+      map['named'] = Variable<bool>(named.value);
+    }
+    if (unusedAt.present) {
+      map['unused_at'] = Variable<int>(unusedAt.value);
+    }
     if (rowid.present) {
       map['rowid'] = Variable<int>(rowid.value);
     }
@@ -2545,6 +2650,8 @@ class MediaCompanion extends UpdateCompanion<MediaRow> {
           ..write('cloudFileId: $cloudFileId, ')
           ..write('cloudMd5: $cloudMd5, ')
           ..write('createdAt: $createdAt, ')
+          ..write('named: $named, ')
+          ..write('unusedAt: $unusedAt, ')
           ..write('rowid: $rowid')
           ..write(')'))
         .toString();
@@ -3772,6 +3879,8 @@ typedef $$MediaTableCreateCompanionBuilder = MediaCompanion Function({
   Value<String?> cloudFileId,
   Value<String?> cloudMd5,
   required int createdAt,
+  Value<bool> named,
+  Value<int?> unusedAt,
   Value<int> rowid,
 });
 typedef $$MediaTableUpdateCompanionBuilder = MediaCompanion Function({
@@ -3782,6 +3891,8 @@ typedef $$MediaTableUpdateCompanionBuilder = MediaCompanion Function({
   Value<String?> cloudFileId,
   Value<String?> cloudMd5,
   Value<int> createdAt,
+  Value<bool> named,
+  Value<int?> unusedAt,
   Value<int> rowid,
 });
 
@@ -3825,6 +3936,16 @@ class $$MediaTableFilterComposer extends Composer<_$AppDb, $MediaTable> {
 
   ColumnFilters<int> get createdAt => $composableBuilder(
     column: $table.createdAt,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get named => $composableBuilder(
+    column: $table.named,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get unusedAt => $composableBuilder(
+    column: $table.unusedAt,
     builder: (column) => ColumnFilters(column),
   );
 }
@@ -3871,6 +3992,16 @@ class $$MediaTableOrderingComposer extends Composer<_$AppDb, $MediaTable> {
     column: $table.createdAt,
     builder: (column) => ColumnOrderings(column),
   );
+
+  ColumnOrderings<bool> get named => $composableBuilder(
+    column: $table.named,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get unusedAt => $composableBuilder(
+    column: $table.unusedAt,
+    builder: (column) => ColumnOrderings(column),
+  );
 }
 
 class $$MediaTableAnnotationComposer extends Composer<_$AppDb, $MediaTable> {
@@ -3903,6 +4034,12 @@ class $$MediaTableAnnotationComposer extends Composer<_$AppDb, $MediaTable> {
 
   GeneratedColumn<int> get createdAt =>
       $composableBuilder(column: $table.createdAt, builder: (column) => column);
+
+  GeneratedColumn<bool> get named =>
+      $composableBuilder(column: $table.named, builder: (column) => column);
+
+  GeneratedColumn<int> get unusedAt =>
+      $composableBuilder(column: $table.unusedAt, builder: (column) => column);
 }
 
 class $$MediaTableTableManager
@@ -3940,6 +4077,8 @@ class $$MediaTableTableManager
                 Value<String?> cloudFileId = const Value.absent(),
                 Value<String?> cloudMd5 = const Value.absent(),
                 Value<int> createdAt = const Value.absent(),
+                Value<bool> named = const Value.absent(),
+                Value<int?> unusedAt = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => MediaCompanion(
                 id: id,
@@ -3949,6 +4088,8 @@ class $$MediaTableTableManager
                 cloudFileId: cloudFileId,
                 cloudMd5: cloudMd5,
                 createdAt: createdAt,
+                named: named,
+                unusedAt: unusedAt,
                 rowid: rowid,
               ),
           createCompanionCallback:
@@ -3960,6 +4101,8 @@ class $$MediaTableTableManager
                 Value<String?> cloudFileId = const Value.absent(),
                 Value<String?> cloudMd5 = const Value.absent(),
                 required int createdAt,
+                Value<bool> named = const Value.absent(),
+                Value<int?> unusedAt = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => MediaCompanion.insert(
                 id: id,
@@ -3969,6 +4112,8 @@ class $$MediaTableTableManager
                 cloudFileId: cloudFileId,
                 cloudMd5: cloudMd5,
                 createdAt: createdAt,
+                named: named,
+                unusedAt: unusedAt,
                 rowid: rowid,
               ),
           withReferenceMapper: (p0) => p0

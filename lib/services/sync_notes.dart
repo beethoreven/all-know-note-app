@@ -138,7 +138,17 @@ extension _SyncNotes on SyncEngine {
 
     final changed = [for (final v in await _versions()) if (v.changed) v];
     Future<void> send(_Versions v) async {
-      final row = await (store.db.select(store.db.notes)..where((t) => t.id.equals(v.id))).getSingle();
+      // ★ Read and marked in one: between the two the note could be saved without the file, and the file
+      //   deleted, while this text goes to the cloud naming it.
+      final row = await store.db.transaction(() async {
+        final row = await (store.db.select(store.db.notes)..where((t) => t.id.equals(v.id))).getSingle();
+        final files = [for (final f in MediaFile.decode(row.media)) f.id];
+        if (files.isNotEmpty) {
+          await (store.db.update(store.db.media)..where((t) => t.id.isIn(files)))
+              .write(const MediaCompanion(named: Value(true)));
+        }
+        return row;
+      });
       final file = files[v.id];
       if (file == null && row.deleted) {
         // The cloud never had it, or has no trace of it any more.

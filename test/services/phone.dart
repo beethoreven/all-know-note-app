@@ -72,6 +72,7 @@ class Phone {
     for (final f in dir.listSync(recursive: true).whereType<File>()) {
       await f.setLastModified((await f.lastModified()).subtract(time));
     }
+    await store.db.customStatement('UPDATE media SET unused_at = unused_at - ${time.inMilliseconds}');
   }
 
   Future<Note> write(String title, [String body = NoteBody.empty, Note? over]) async => store.save(NoteInput(

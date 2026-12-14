@@ -113,6 +113,12 @@ class Media extends Table {
   TextColumn get cloudMd5 => text().nullable()();
   IntColumn get createdAt => integer()();
 
+  /// A text that names the file went to the cloud, before the file itself did or not.
+  BoolColumn get named => boolean().withDefault(const Constant(false))();
+
+  /// Since when such a file, never uploaded, has no use here (Store.cleanupMedia).
+  IntColumn get unusedAt => integer().nullable()();
+
   @override
   Set<Column> get primaryKey => {id};
 }

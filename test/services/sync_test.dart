@@ -191,6 +191,49 @@ void main() {
       expect(await a.titles(), ['共用', '共用（衝突副本）']);
     });
 
+    test('a picture that was replaced before it went up is still there for the copy another phone kept', () async {
+      final n = await a.write('共用', textBody('原本'));
+      await both();
+      final there = (await b.store.byId(n.id))!;
+      await a.put(image);
+      final had = await a.write('共用', bodyOf([embed(image)]), n);
+      await a.sync.syncNow(); // Only the text: pictures stay on the phone with that switch off.
+      await a.later(const Duration(days: 3));
+      await a.write('共用', textBody('甲換掉圖了'), had);
+      expect(a.files, {'files/images/${image.name}'});
+      await b.write('共用', textBody('乙改'), there);
+      await b.sync.syncNow();
+      await settle();
+      await a.store.cleanupMedia();
+      await a.later(const Duration(days: 30));
+      await a.store.cleanupMedia();
+      expect(await a.titles(), hasLength(greaterThan(1)));
+      expect(a.files, {'files/images/${image.name}'}, reason: 'a copy uses it');
+    });
+
+    test('a picture that was replaced and that no copy wants goes after a week', () async {
+      await both();
+      await a.put(image);
+      final had = await a.write('共用', bodyOf([embed(image)]));
+      await a.sync.syncNow();
+      await a.later(const Duration(days: 3));
+      await a.write('共用', textBody('甲換掉圖了'), had);
+      await a.later(const Duration(days: 6));
+      await a.store.cleanupMedia();
+      expect(a.files, isNotEmpty);
+      await a.later(const Duration(days: 2));
+      await a.store.cleanupMedia();
+      expect(a.files, isEmpty);
+    });
+
+    test('one whose text never left the phone goes at once', () async {
+      await a.put(image);
+      final had = await a.write('自己的', bodyOf([embed(image)]));
+      await a.later(const Duration(minutes: 5));
+      await a.write('自己的', textBody('不要圖了'), had);
+      expect(a.files, isEmpty);
+    });
+
     test('a star here and new text there both stay; of two stars the later counts', () async {
       final n = await a.write('共用', textBody('原本'));
       await both();
