@@ -134,8 +134,8 @@ extension _SyncNotes on SyncEngine {
 
     if (news.isNotEmpty) arriving.value = (done: 0, total: news.length);
     try {
-      await SyncEngine._together([for (final e in news) if (mine[e.key] == null) e], _atOnce, count);
-      await SyncEngine._together([for (final e in news) if (mine[e.key] != null) e], _atOnce, count);
+      await together([for (final e in news) if (mine[e.key] == null) e], _atOnce, count);
+      await together([for (final e in news) if (mine[e.key] != null) e], _atOnce, count);
     } finally {
       arriving.value = null;
     }
@@ -180,8 +180,8 @@ extension _SyncNotes on SyncEngine {
       up++;
     }
 
-    await SyncEngine._together([for (final v in changed) if (files[v.id] == null) v], _atOnce, send);
-    await SyncEngine._together([for (final v in changed) if (files[v.id] != null) v], _atOnce, send);
+    await together([for (final v in changed) if (files[v.id] == null) v], _atOnce, send);
+    await together([for (final v in changed) if (files[v.id] != null) v], _atOnce, send);
     if (down > 0) await onNotesChanged?.call();
     AppLog.info('sync.notes', {'down': down, 'up': up, 'conflicts': conflicts, 'complete': complete});
     return complete;

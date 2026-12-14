@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 
 import '../core/files.dart';
 import '../core/log.dart';
+import '../core/parallel.dart';
 import '../core/time.dart';
 import '../data/database.dart';
 import '../data/store.dart';
@@ -83,6 +84,10 @@ class ExportService {
       this.awake,
       this.notice,
       this.retryPause = const Duration(seconds: 5)});
+
+  /// How many files come down at the same time. Most are a few MB at the most: one after another, most of the
+  /// time goes to waiting for Drive's answers.
+  static const filesAtOnce = 6;
 
   /// Between two tries of a step that the network broke off ([_patiently]).
   final Duration retryPause;
@@ -223,11 +228,14 @@ class ExportService {
       final json = utf8.encode(jsonEncode(await _data(notes, notebookId)));
       encoder.addArchiveFile(ArchiveFile('data.json', json.length, json));
       final files = _files(notes).values.toList();
-      for (final (i, f) in files.indexed) {
-        update('正在匯出，請勿關閉 App（${i + 1}／${files.length} 個圖片與影片）');
-        // Stored, not compressed again: they all are already.
-        final got = await sync.withFile(
-            f, tmpDir, (file) => encoder.addFile(file, '${f.kind.folder}/${f.name}', ZipFileEncoder.store));
+      var packed = 0;
+      void tell() => update('正在匯出，請勿關閉 App（$packed／${files.length} 個圖片與影片）');
+      final inTurn = OneAtATime();
+      Future<void> pack(MediaFile f) async {
+        // ★ They arrive side by side, but go into the zip one after another: two at once would write into each
+        //   other. Stored, not compressed again: they all are already.
+        final got = await sync.withFile(f, tmpDir,
+            (file) => inTurn(() => encoder.addFile(file, '${f.kind.folder}/${f.name}', ZipFileEncoder.store)));
         switch (got) {
           case Fetched.ok:
             break;
@@ -238,6 +246,14 @@ class ExportService {
           default:
             throw ExportProblem('有${f.kind.label}現在下載不到（${got.why}），請稍後再試');
         }
+        packed++;
+        tell();
+      }
+
+      tell();
+      // A video by itself: it fills the connection alone, and takes the phone's room.
+      for (final video in [false, true]) {
+        await together([for (final f in files) if ((f.kind == MediaKind.video) == video) f], video ? 1 : filesAtOnce, pack);
       }
     } finally {
       await encoder.close();

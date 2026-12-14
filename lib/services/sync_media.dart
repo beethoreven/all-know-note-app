@@ -57,7 +57,7 @@ extension SyncMedia on SyncEngine {
     final cloud = _cloud(interactive: false);
     final used = await store.mediaInUse();
     var kept = 0;
-    await SyncEngine._together(files, _uploadsAtOnce, (f) async {
+    await together(files, _uploadsAtOnce, (f) async {
       try {
         final needless = !used.containsKey(f.id) || await _cloudCopy(cloud, f) != null;
         // Looked at only now: asking took a while, and it may have been opened meanwhile.
@@ -100,7 +100,7 @@ extension SyncMedia on SyncEngine {
         toFree.add(f);
       }
     }
-    await SyncEngine._together(toFree, _uploadsAtOnce, (f) async {
+    await together(toFree, _uploadsAtOnce, (f) async {
       try {
         if (!await _freeIfInCloud(cloud, f)) toUpload.add(f);
       } on CloudError catch (e) {
@@ -126,7 +126,7 @@ extension SyncMedia on SyncEngine {
     try {
       for (final small in [true, false]) {
         final batch = [for (final f in toUpload) if ((f.kind == MediaKind.image) == small) f];
-        await SyncEngine._together(batch, small ? _uploadsAtOnce : 1, (f) async {
+        await together(batch, small ? _uploadsAtOnce : 1, (f) async {
           try {
             if (await _upload(cloud, f, free: free)) up++;
             gone++;

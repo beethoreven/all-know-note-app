@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import '../core/constants.dart';
 import '../core/files.dart';
 import '../core/log.dart';
+import '../core/parallel.dart';
 import '../core/time.dart';
 import '../data/database.dart';
 import '../data/store.dart';
@@ -374,28 +375,6 @@ class SyncEngine extends ChangeNotifier {
   void dispose() {
     _retry?.cancel();
     super.dispose();
-  }
-
-  /// Runs [run] over [items], at most [atOnce] at a time. After a failure nothing new starts; the
-  /// ones in flight finish (each upload frees the phone's copy only after its own check), then
-  /// the first failure is thrown, as it would be one at a time.
-  static Future<void> _together<T>(List<T> items, int atOnce, Future<void> Function(T item) run) async {
-    var next = 0;
-    (Object, StackTrace)? failure;
-    Future<void> worker() async {
-      while (failure == null && next < items.length) {
-        final item = items[next++];
-        try {
-          await run(item);
-        } catch (e, st) {
-          failure ??= (e, st);
-        }
-      }
-    }
-
-    await Future.wait([for (var i = 0; i < atOnce && i < items.length; i++) worker()]);
-    final failed = failure;
-    if (failed != null) Error.throwWithStackTrace(failed.$1, failed.$2);
   }
 
   // ── Showing files ──────────────────────────────────────────

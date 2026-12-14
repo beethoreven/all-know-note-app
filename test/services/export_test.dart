@@ -180,6 +180,26 @@ void main() {
     await expectLater(s.export(tmp(a)), throwsA(isA<CloudError>().having((e) => e.kind, 'kind', 'network')));
   });
 
+  test('files only in the cloud come down several at a time, and each ends up whole in the file', () async {
+    for (var i = 0; i < 20; i++) {
+      cloud.files['i$i'] = FakeEntry(shrunk(100 + i).name, List.filled(500 + i, i), {}, appData: false);
+    }
+    await a.write('很多圖', bodyOf([for (var i = 0; i < 20; i++) picture(100 + i)]));
+    var now = 0, most = 0;
+    cloud.beforeDownload = (_) async {
+      if (++now > most) most = now;
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      now--;
+    };
+    final (file, missing) = await exportFrom(a);
+    expect((most, missing), (ExportService.filesAtOnce, 0));
+    cloud.beforeDownload = null;
+    await importTo(b, file);
+    for (var i = 0; i < 20; i++) {
+      expect(await b.store.mediaFile(shrunk(100 + i)).readAsBytes(), List.filled(500 + i, i));
+    }
+  });
+
   test('what is in the trash stays out', () async {
     final n = await a.write('丟掉的');
     await a.write('留著的');
