@@ -126,8 +126,19 @@ extension _SyncNotes on SyncEngine {
     // ★ What is new before what changed, here and when uploading. Where two texts met, the phone that
     //   noticed keeps one as a new note and changes the other. A phone that got only the change would
     //   think nothing uses the files of the old text any more, and clear one that never went up.
-    await SyncEngine._together([for (final e in news) if (mine[e.key] == null) e], _atOnce, bring);
-    await SyncEngine._together([for (final e in news) if (mine[e.key] != null) e], _atOnce, bring);
+    var arrived = 0;
+    Future<void> count(MapEntry<String, CloudFile> e) async {
+      await bring(e);
+      arriving.value = (done: ++arrived, total: news.length);
+    }
+
+    if (news.isNotEmpty) arriving.value = (done: 0, total: news.length);
+    try {
+      await SyncEngine._together([for (final e in news) if (mine[e.key] == null) e], _atOnce, count);
+      await SyncEngine._together([for (final e in news) if (mine[e.key] != null) e], _atOnce, count);
+    } finally {
+      arriving.value = null;
+    }
 
     // Sent before and gone from the cloud (the user deleted the app's hidden data): they go up again.
     final gone = [for (final v in mine.values) if (v.cloudContent != null && !v.deleted && files[v.id] == null) v.id];

@@ -18,6 +18,7 @@ import 'export_crypto.dart';
 import 'export_keys.dart';
 import 'screen_awake.dart';
 import 'sync_engine.dart';
+import 'work_notice.dart';
 
 class ExportProblem implements Exception {
   const ExportProblem(this.message);
@@ -74,7 +75,7 @@ class ImportResult {
 /// - Import also takes that zip unencrypted (a transfer package), made on a computer to bring notes from
 ///   another app. The app never writes one, so an export never leaves the phone readable.
 class ExportService {
-  ExportService({required this.store, required this.sync, required this.appVersion, required this.cloud, this.awake});
+  ExportService({required this.store, required this.sync, required this.appVersion, required this.cloud, this.awake, this.notice});
 
   final Store store;
   final SyncEngine sync;
@@ -82,6 +83,9 @@ class ExportService {
 
   /// Keeps the screen on while an export or import runs: many phones pause the app when it goes off.
   final ScreenAwake? awake;
+
+  /// Lets it go on when another app is in front.
+  final WorkNotice? notice;
   final CloudStore Function({required bool interactive}) cloud;
 
   static const folder = [SyncEngine.rootFolder];
@@ -100,16 +104,20 @@ class ExportService {
     if (step.value != null) return false;
     step.value = label;
     unawaited(awake?.hold('transfer', true));
+    notice?.say('transfer', label);
     return true;
   }
 
   void update(String label) {
-    if (step.value != null) step.value = label;
+    if (step.value == null) return;
+    step.value = label;
+    notice?.say('transfer', label);
   }
 
   void end() {
     step.value = null;
     unawaited(awake?.hold('transfer', false));
+    notice?.say('transfer', null);
   }
 
   /// Shows [what] with how much of it is done, once per percent.

@@ -94,6 +94,7 @@ class SyncEngine extends ChangeNotifier {
     required CloudStore Function({required bool interactive}) cloud,
     Future<bool> Function()? onWifi,
     this.onNotesChanged,
+    this.onLongWork,
     this.retryPause = const Duration(seconds: 2),
     this.imageLimit = ImageSpec.loadTimeout,
     this.fileLimit = VideoSpec.loadTimeout,
@@ -111,6 +112,16 @@ class SyncEngine extends ChangeNotifier {
 
   /// Between the tries of a download an export needs.
   final Duration retryPause;
+
+  /// Told what is going on while it takes long (many files going up or coming back); null when it is over.
+  final void Function(String? text)? onLongWork;
+
+  /// From here on it counts as long.
+  static const _longFromBytes = 20 * 1024 * 1024;
+
+  /// How many of the notes that another phone or an earlier install left in the cloud have arrived in this
+  /// pass; null while none are on their way.
+  final ValueNotifier<({int done, int total})?> arriving = ValueNotifier(null);
 
   /// How long showing a picture, or any other file, waits for its download.
   final Duration imageLimit, fileLimit;
@@ -388,6 +399,9 @@ class SyncEngine extends ChangeNotifier {
   }
 
   // ── Showing files ──────────────────────────────────────────
+
+  /// With [retryPause] growing to half a minute, about six minutes without a network.
+  static const _triesForExport = 16;
 
   final Map<String, Future<File?>> _resolving = {};
   final Map<String, ValueNotifier<double?>> _progress = {};

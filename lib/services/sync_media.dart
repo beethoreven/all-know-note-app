@@ -116,17 +116,29 @@ extension SyncMedia on SyncEngine {
     if (toUpload.isEmpty || hold) return;
     // Several small ones at a time: one after another most of the time goes to waiting for Drive's
     // answers. The others alone: they fill the connection by themselves.
-    var up = 0;
-    for (final small in [true, false]) {
-      final batch = [for (final f in toUpload) if ((f.kind == MediaKind.image) == small) f];
-      await SyncEngine._together(batch, small ? _uploadsAtOnce : 1, (f) async {
-        try {
-          if (await _upload(cloud, f, free: free)) up++;
-        } catch (_) {
-          // Its note was deleted just now, and the file with it: there is nothing to upload any more.
-          if (await store.mediaFile(f).exists()) rethrow;
-        }
-      });
+    var up = 0, gone = 0;
+    final long = toUpload.fold(0, (n, f) => n + f.roughBytes) >= SyncEngine._longFromBytes;
+    void tell() {
+      if (long) onLongWork?.call('正在上傳圖片與影片（$gone／${toUpload.length}）');
+    }
+
+    tell();
+    try {
+      for (final small in [true, false]) {
+        final batch = [for (final f in toUpload) if ((f.kind == MediaKind.image) == small) f];
+        await SyncEngine._together(batch, small ? _uploadsAtOnce : 1, (f) async {
+          try {
+            if (await _upload(cloud, f, free: free)) up++;
+            gone++;
+            tell();
+          } catch (_) {
+            // Its note was deleted just now, and the file with it: there is nothing to upload any more.
+            if (await store.mediaFile(f).exists()) rethrow;
+          }
+        });
+      }
+    } finally {
+      if (long) onLongWork?.call(null);
     }
     AppLog.info('sync.media', {'up': up});
   }
@@ -319,7 +331,8 @@ extension SyncMedia on SyncEngine {
     var missing = 0;
     try {
       await store.recordLocalFiles();
-      for (final f in elsewhere) {
+      for (final (i, f) in elsewhere.indexed) {
+        onLongWork?.call('正在把圖片與影片下載回手機（${i + 1}／${elsewhere.length}）');
         // Copied only while it is being played; the cached one then goes with the next clean-up.
         final cached = await store.takeFromCache(f, move: !playing.contains(f.id));
         if (!cached) {
@@ -361,6 +374,8 @@ extension SyncMedia on SyncEngine {
       }
       await store.setSetting(SyncKeys.mediaSwitchingOff, null);
       throw const SyncProblem('下載失敗，手機的空間不足，所以沒有關閉。這次下載的檔案已經清掉，圖片與影片都還在雲端。請先騰出空間再試');
+    } finally {
+      onLongWork?.call(null);
     }
   }
 
@@ -410,7 +425,8 @@ extension SyncMedia on SyncEngine {
 
   /// Runs [use] on a file, for an export: the phone's own, the cached one, or else one downloaded into
   /// [scratch] that goes again right after. Nobody is looking at it, so a cached one stays no longer for
-  /// it. A download is tried a few times: an export needs every one of them.
+  /// it. A download is tried for several minutes: an export needs every one of them, and a change
+  /// from Wi‑Fi to mobile data in the middle of an hour's work must not cost all of it.
   Future<Fetched> withFile(MediaFile f, Directory scratch, Future<void> Function(File file) use) async {
     for (final file in [store.mediaFile(f), store.cachedFile(f)]) {
       if (!await file.exists()) continue;
@@ -422,7 +438,7 @@ extension SyncMedia on SyncEngine {
       }
     }
     final file = File('${scratch.path}/${f.name}');
-    final got = await _fetch(f, file, tries: 3);
+    final got = await _fetch(f, file, tries: SyncEngine._triesForExport);
     if (got != Fetched.ok) return got;
     try {
       await use(file);
@@ -458,10 +474,10 @@ extension SyncMedia on SyncEngine {
       } catch (e) {
         AppLog.warn('sync.media_download_failed', {'kind': f.kind.code, 'type': e.runtimeType.toString()});
         if (isNoRoom(e)) return Fetched.noRoom;
-        if (n == tries) {
-          return e is CloudError && e.kind == 'unauthorized' ? Fetched.noPermission : Fetched.unreachable;
-        }
-        await Future<void>.delayed(retryPause * n);
+        // Waiting doesn't bring a permission back.
+        final refused = e is CloudError && e.kind == 'unauthorized';
+        if (n == tries || refused && n >= 3) return refused ? Fetched.noPermission : Fetched.unreachable;
+        await Future<void>.delayed(retryPause * (n > 4 ? 15 : 1 << (n - 1)));
       }
     }
   }

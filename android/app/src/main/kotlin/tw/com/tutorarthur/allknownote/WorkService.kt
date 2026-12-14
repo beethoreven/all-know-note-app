@@ -1,0 +1,98 @@
+package tw.com.tutorarthur.allknownote
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.IBinder
+import android.os.PowerManager
+import io.flutter.plugin.common.BinaryMessenger
+import io.flutter.plugin.common.MethodChannel
+
+/**
+ * Keeps the app running while it exports, imports or uploads a lot and another app is in front: without it
+ * the phone takes the network away, or pauses the app altogether, within a minute. Does no work itself; it
+ * only holds the notification that Android asks for in exchange.
+ */
+class WorkService : Service() {
+    private var lock: PowerManager.WakeLock? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val note = notice(this, intent?.getStringExtra(TEXT) ?: "")
+        startForeground(ID, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        if (lock == null) {
+            // The screen may go off meanwhile, and the processor with it.
+            lock = getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "allknownote:work")
+                .apply { acquire(LONGEST_MS) }
+        }
+        return START_NOT_STICKY
+    }
+
+    /** Swiped away: the work went with the app's screen. */
+    override fun onTaskRemoved(rootIntent: Intent?) = stopSelf()
+
+    /** Android 15 allows this kind six hours a day; staying longer would crash the app. */
+    override fun onTimeout(startId: Int, fgsType: Int) = stopSelf()
+
+    override fun onDestroy() {
+        lock?.let { if (it.isHeld) it.release() }
+        lock = null
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val ID = 0x7ffffff0
+        private const val CHANNEL = "work"
+        private const val TEXT = "text"
+        private const val LONGEST_MS = 6 * 60 * 60 * 1000L
+
+        private fun notice(context: Context, text: String): Notification {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL, "進行中的工作", NotificationManager.IMPORTANCE_LOW)
+                    .apply { description = "匯出、匯入與大量上傳時顯示，讓手機不要中途暫停它" })
+            val open = PendingIntent.getActivity(
+                context, 0,
+                Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            return Notification.Builder(context, CHANNEL)
+                .setSmallIcon(R.drawable.ic_reminder)
+                .setContentTitle("全知筆記")
+                .setContentText(text)
+                .setContentIntent(open)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setCategory(Notification.CATEGORY_PROGRESS)
+                .build()
+        }
+
+        fun register(context: Context, messenger: BinaryMessenger) {
+            MethodChannel(messenger, "tw.com.tutorarthur.allknownote/work").setMethodCallHandler { call, result ->
+                val service = Intent(context, WorkService::class.java)
+                try {
+                    when (call.method) {
+                        "show" -> context.startForegroundService(service.putExtra(TEXT, call.arguments as String))
+                        "update" -> context.getSystemService(NotificationManager::class.java)
+                            .notify(ID, notice(context, call.arguments as String))
+                        "stop" -> {
+                            context.stopService(service)
+                            context.getSystemService(NotificationManager::class.java).cancel(ID)
+                        }
+                        else -> return@setMethodCallHandler result.notImplemented()
+                    }
+                    result.success(null)
+                } catch (e: Exception) {
+                    // Not allowed to start from the background: the work goes on as long as the phone lets it.
+                    result.error("work_failed", e.javaClass.simpleName, null)
+                }
+            }
+        }
+    }
+}

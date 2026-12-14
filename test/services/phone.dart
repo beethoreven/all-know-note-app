@@ -36,6 +36,9 @@ class Phone {
   final Directory dir;
   bool onWifi = true;
 
+  /// What the sync said while it took long.
+  final long = <String?>[];
+
   /// How often the sync told that notes changed.
   int told = 0;
 
@@ -56,6 +59,7 @@ class Phone {
             cloud: ({required interactive}) => cloud,
             onWifi: () async => phone.onWifi,
             onNotesChanged: () async => phone.told++,
+            onLongWork: (text) => phone.long.add(text),
             retryPause: Duration.zero,
             imageLimit: limit,
             fileLimit: limit),
@@ -70,7 +74,11 @@ class Phone {
   /// The phone as it is [time] later: every file was last touched that much earlier.
   Future<void> later(Duration time) async {
     for (final f in dir.listSync(recursive: true).whereType<File>()) {
-      await f.setLastModified((await f.lastModified()).subtract(time));
+      try {
+        await f.setLastModified((await f.lastModified()).subtract(time));
+      } on FileSystemException {
+        // A sync running meanwhile moved or deleted it.
+      }
     }
     await store.db.customStatement('UPDATE media SET unused_at = unused_at - ${time.inMilliseconds}');
   }

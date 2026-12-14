@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -71,6 +72,28 @@ void main() {
     expect(find.text('雲端的筆記'), findsOneWidget);
     final s = (await tester.runAsync(store.allSettings))!;
     expect((s[SyncKeys.notes], s[SyncKeys.media]), ('1', '1'), reason: 'both stay on');
+  });
+
+  appTest('while the notes come back it says how many of them are there', (tester) async {
+    GoogleSignInPlatform.instance = FakeGoogle();
+    final cloud = FakeCloud();
+    await tester.runAsync(() async {
+      final other = await Phone.create(cloud);
+      await other.store.setSetting(Keys.userName, '小美');
+      for (var i = 0; i < 3; i++) {
+        await other.write('第 $i');
+      }
+      await other.sync.setNotesOn(true);
+      await other.dispose();
+    });
+    final gate = Completer<void>();
+    cloud.beforeRead = () => gate.future;
+    await pumpApp(tester, name: null, signedIn: true, overrides: [syncWith(cloud)]);
+    await tap(tester, '從雲端取回');
+    expect(find.textContaining('（0／3 則）'), findsOneWidget);
+    gate.complete();
+    await settle(tester);
+    expect(find.text('3 則筆記'), findsOneWidget);
   });
 
   appTest('first launch → 從雲端取回 with nothing in the cloud: says so and stays on the first page', (tester) async {

@@ -234,6 +234,20 @@ void main() {
       expect(a.files, isEmpty);
     });
 
+    test('notes on their way from the cloud are counted', () async {
+      for (var i = 0; i < 5; i++) {
+        await a.write('第 $i');
+      }
+      await a.sync.setNotesOn(true);
+      final seen = <(int, int)?>[];
+      b.sync.arriving.addListener(() {
+        final v = b.sync.arriving.value;
+        seen.add(v == null ? null : (v.done, v.total));
+      });
+      await b.sync.setNotesOn(true);
+      expect(seen, [for (var i = 0; i <= 5; i++) (i, 5), null]);
+    });
+
     test('a star here and new text there both stay; of two stars the later counts', () async {
       final n = await a.write('共用', textBody('原本'));
       await both();
@@ -388,6 +402,26 @@ void main() {
       await a.sync.setNotesOn(true, media: true);
       await expectLater(a.sync.setNotesOn(false), throwsA(isA<SyncProblem>()));
       expect(await a.sync.notesOn, isTrue);
+    });
+
+    test('a large upload is told to the phone until it is over, also when it breaks off; a small one isn\'t', () async {
+      await a.put(image);
+      await a.write('小', bodyOf([embed(image)]));
+      await a.sync.setNotesOn(true, media: true);
+      expect(a.long, isEmpty);
+      const big = VideoRef(
+          id: '00000000-0000-4000-8000-000000000055', coverId: '00000000-0000-4000-8000-000000000056', width: 1, height: 1, durationMs: 1, bytes: 30 * 1024 * 1024);
+      for (final f in NoteBody.media(bodyOf([{NoteBody.videoType: big.encode()}]))) {
+        await a.put(f);
+      }
+      await a.write('大', bodyOf([{NoteBody.videoType: big.encode()}]));
+      cloud.beforeUpload = (_) async => throw const CloudError('network', 'no');
+      await a.sync.syncNow();
+      expect(a.long, ['正在上傳圖片與影片（0／2）', null]);
+      cloud.beforeUpload = null;
+      a.long.clear();
+      await a.sync.syncNow();
+      expect(a.long, [for (var i = 0; i <= 2; i++) '正在上傳圖片與影片（$i／2）', null]);
     });
 
     test('every kind goes up under its own extension and folder, and shows on the other phone', () async {

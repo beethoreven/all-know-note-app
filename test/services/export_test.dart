@@ -8,6 +8,7 @@ import 'package:all_know_note/services/drive_store.dart';
 import 'package:all_know_note/services/export_service.dart';
 import 'package:all_know_note/services/screen_awake.dart';
 import 'package:all_know_note/services/sync_engine.dart';
+import 'package:all_know_note/services/work_notice.dart';
 import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
@@ -144,6 +145,24 @@ void main() {
     expect(said, containsAllInOrder(['正在加密，請勿關閉 App（100%）', '正在存到雲端硬碟，請勿關閉 App（100%）', null]));
   });
 
+  test('the phone is told about it from the start to the end, not more than once a second', () async {
+    final told = <(String, String?)>[];
+    var clock = DateTime(2026);
+    final notice = WorkNotice(call: (method, text) async => told.add((method, text)), clock: () => clock);
+    final s = ExportService(
+        store: a.store, sync: a.sync, appVersion: () => '0.1.0', cloud: ({required interactive}) => cloud, notice: notice);
+    s.begin('正在匯出');
+    s.update('太快了');
+    clock = clock.add(const Duration(seconds: 2));
+    s.update('下一步');
+    // Something else runs at the same time: the notification goes with the last of them.
+    notice.say('sync', '上傳');
+    s.end();
+    notice.say('sync', null);
+    await Future<void>.delayed(Duration.zero);
+    expect(told, [('show', '正在匯出'), ('update', '下一步'), ('update', '上傳'), ('stop', null)]);
+  });
+
   test('what is in the trash stays out', () async {
     final n = await a.write('丟掉的');
     await a.write('留著的');
@@ -189,6 +208,16 @@ void main() {
       final opened = await service(b).open(file, tmp(b));
       expect(File('${opened.files.path}/images/${uid(1)}.jpg').readAsStringSync(), 'content of ${uid(1)}.jpg');
       expect([for (final f in a.files) if (!f.startsWith('全知筆記')) f], isEmpty);
+    });
+
+    test('a network that is gone for a while doesn\'t cost the export', () async {
+      var fails = 8;
+      cloud.beforeDownload = (_) async {
+        if (fails-- > 0) throw const CloudError('network', 'no');
+      };
+      final (_, missing) = await exportFrom(a);
+      expect(missing, 0);
+      expect(fails, lessThan(0));
     });
 
     test('one that can\'t be had now stops the export with a message', () async {

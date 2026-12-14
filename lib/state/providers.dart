@@ -24,6 +24,7 @@ import '../services/screen_awake.dart';
 import '../services/sync_engine.dart';
 import '../services/text_order.dart';
 import '../services/video_service.dart';
+import '../services/work_notice.dart';
 
 /// Replaced in main() with the real store; tests pass one on an in-memory database.
 final storeProvider = Provider<Store>((ref) => throw UnimplementedError('storeProvider must be overridden in main'));
@@ -31,6 +32,8 @@ final storeProvider = Provider<Store>((ref) => throw UnimplementedError('storePr
 final imageServiceProvider = Provider<ImageService>((ref) => ImageService(ref.watch(storeProvider)));
 
 final videoServiceProvider = Provider<VideoService>((ref) => VideoService(ref.watch(storeProvider)));
+
+final workNoticeProvider = Provider<WorkNotice>((ref) => WorkNotice());
 
 final screenAwakeProvider =
     Provider<ScreenAwake>((ref) => ScreenAwake(ref.watch(videoServiceProvider).platform.keepScreenOn));
@@ -113,6 +116,7 @@ final syncEngineProvider = Provider<SyncEngine>((ref) {
     auth: auth,
     cloud: ({required interactive}) => GoogleDriveStore(auth, interactive: interactive),
     onWifi: Network.onWifi,
+    onLongWork: (text) => ref.read(workNoticeProvider).say('sync', text),
   );
   // What was held back for Wi‑Fi goes up as soon as the phone is on it, not at the next pass
   // something else happens to start.
@@ -132,6 +136,7 @@ final exportServiceProvider = Provider<ExportService>((ref) {
     appVersion: () => ref.read(appVersionProvider),
     cloud: ({required interactive}) => GoogleDriveStore(auth, interactive: interactive),
     awake: ref.watch(screenAwakeProvider),
+    notice: ref.watch(workNoticeProvider),
   );
 });
 
