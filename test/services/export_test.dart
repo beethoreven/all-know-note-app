@@ -2,670 +2,312 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:all_know_note/core/time.dart';
-import 'package:archive/archive_io.dart';
-import 'package:all_know_note/data/database.dart';
 import 'package:all_know_note/data/store.dart';
 import 'package:all_know_note/domain/note.dart';
-import 'package:all_know_note/domain/mood.dart';
-import 'package:all_know_note/services/api_client.dart';
-import 'package:all_know_note/services/auth_service.dart';
 import 'package:all_know_note/services/drive_store.dart';
 import 'package:all_know_note/services/export_service.dart';
 import 'package:all_know_note/services/sync_engine.dart';
+import 'package:archive/archive_io.dart';
+import 'package:crypto/crypto.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
-import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
 
 import 'fake_cloud.dart';
+import 'phone.dart';
 
-class _MemoryStorage implements AuthStorage {
-  final values = <String, String>{};
+String uid(int n) => '00000000-0000-4000-8000-${n.toString().padLeft(12, '0')}';
 
-  @override
-  Future<String?> read(String key) async => values[key];
+Map<String, Object> picture(int n) => {NoteBody.imageType: ImageRef(uid(n), 10, 10).encode()};
 
-  @override
-  Future<void> write(String key, String? value) async => value == null ? values.remove(key) : values[key] = value;
-}
-
-/// Stands in for the server's conversion: what router-backend's export_formats does for these
-/// versions (1→2 nothing, 2→3 a null mood after the body), or the error it was told to give.
-class _FakeApi extends ApiClient {
-  _FakeApi() : super(baseUrl: 'https://test.invalid');
-
-  final sent = <Map<String, Object?>>[];
-  Object? error;
-
-  @override
-  Future<Map<String, dynamic>> convert(Map<String, Object?> dataJson) async {
-    sent.add(jsonDecode(jsonEncode(dataJson)) as Map<String, Object?>);
-    if (error != null) throw error!;
-    final notes = [
-      for (final d in (dataJson['notes']! as List).cast<Map>())
-        {for (final e in d.entries) ...{e.key: e.value, if (e.key == 'body') 'mood': null}},
-    ];
-    return {
-      'format_version': ExportService.formatVersion,
-      'data': {...dataJson, 'format_version': ExportService.formatVersion, 'notes': notes},
-      'missing': const [],
-    };
-  }
-}
-
-class _Phone {
-  _Phone(this.store, this.sync, this.export, this.dir, this.api);
-
-  final Store store;
-  final SyncEngine sync;
-  final ExportService export;
-  final Directory dir;
-  final _FakeApi api;
-
-  static Future<_Phone> create(FakeCloud cloud) async {
-    final dir = Directory.systemTemp.createTempSync('akn_export_');
-    final store = Store(AppDb(NativeDatabase.memory()),
-        imagesDir: Directory('${dir.path}/images'), cacheDir: Directory('${dir.path}/cache'));
-    final storage = _MemoryStorage()
-      ..values['auth_user'] = jsonEncode({'sub': 'u1', 'email': 'u1@example.com', 'name': null, 'photo': null});
-    final auth = AuthService(storage);
-    await auth.init();
-    FakeCloud factory({required bool interactive}) => cloud;
-    final sync = SyncEngine(store: store, auth: auth, cloud: factory, retryPause: Duration.zero);
-    final api = _FakeApi();
-    return _Phone(
-        store, sync, ExportService(store: store, sync: sync, appVersion: () => '0.1.0', cloud: factory, api: api), dir, api);
-  }
-
-  Future<void> dispose() async {
-    await store.db.close();
-    dir.deleteSync(recursive: true);
-  }
-}
+MediaFile shrunk(int n) => MediaFile(uid(n), MediaKind.image, 'jpg');
 
 void main() {
   driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
   late FakeCloud cloud;
-  late _Phone a, b;
-  const day = Day(2026, 11, 11);
+  late Phone a, b;
 
   setUp(() async {
     GoogleSignInPlatform.instance = FakeGoogle();
     cloud = FakeCloud();
-    a = await _Phone.create(cloud);
-    b = await _Phone.create(cloud);
+    a = await Phone.create(cloud);
+    b = await Phone.create(cloud);
   });
 
   tearDown(() async {
+    TimeRules.now = DateTime.now;
     await a.dispose();
     await b.dispose();
   });
 
-  Future<File> exportFrom(_Phone p) async {
-    final (:name, missing: _) = await p.export.export(Directory('${p.dir.path}/tmp'));
-    final entry = cloud.files.values.singleWhere((f) => f.name == name);
-    expect(name, startsWith('全知筆記_匯出_'));
-    final file = File('${p.dir.path}/$name')..writeAsBytesSync(entry.bytes);
-    return file;
+  ExportService service(Phone p) => ExportService(
+      store: p.store, sync: p.sync, appVersion: () => '0.1.0', cloud: ({required interactive}) => cloud);
+
+  Directory tmp(Phone p, [String name = 'tmp']) => Directory('${p.dir.path}/$name');
+
+  File zipOf(Phone p, String name, Object? data, [Map<String, List<int>> files = const {}]) {
+    final archive = Archive();
+    if (data != null) {
+      final bytes = utf8.encode(jsonEncode(data));
+      archive.addFile(ArchiveFile('data.json', bytes.length, bytes));
+    }
+    files.forEach((n, bytes) => archive.addFile(ArchiveFile(n, bytes.length, bytes)));
+    return File('${p.dir.path}/$name')..writeAsBytesSync(ZipEncoder().encode(archive));
   }
 
-  test('export → import on another phone brings back notes, images and the name', () async {
-    await a.store.setSetting(Keys.userName, '小明');
-    final imageId = Store.newId();
-    final img = a.store.imageFile(imageId);
-    await img.parent.create(recursive: true);
-    await img.writeAsBytes(List.generate(3000, (i) => i % 200));
-    await a.store.addImage(imageId);
-    final body = jsonEncode([
-      {'insert': '有圖\n'},
-      {'insert': {NoteBody.imageType: ImageRef(imageId, 10, 10).encode()}},
-      {'insert': '\n'},
-    ]);
-    await a.store.save(NoteInput(day: day, title: '圖文', body: body));
-    await a.store.save(NoteInput(day: day.addDays(1), title: '第二篇', body: NoteBody.empty));
+  Map<String, Object?> dataWith(List<Object?> notes, {List<Object?> books = const [], int version = 1}) =>
+      {'format_version': version, 'user_name': null, 'default_notebook': null, 'notebooks': books, 'notes': notes};
 
-    final file = await exportFrom(a);
-    expect(utf8.decode(file.readAsBytesSync().sublist(0, 6)), 'ALLMOD');
+  Map<String, Object?> note(int n, String title, {String body = NoteBody.empty, int updated = 2, Object? book}) =>
+      {'id': uid(n), 'notebook': book, 'title': title, 'body': body, 'created_at': 1, 'updated_at': updated};
 
-    final opened = await b.export.open(file, Directory('${b.dir.path}/tmp'));
-    final result = await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
-    expect(result.added, 2);
-    expect(result.images, 1);
-    expect((await b.store.noteOn(day))!.title, '圖文');
-    expect(await b.store.imageFile(imageId).readAsBytes(), List.generate(3000, (i) => i % 200));
-    expect(await b.store.getSetting(Keys.userName), '小明');
-  });
+  Future<(File, int)> exportFrom(Phone p, {String? id, String? name}) async {
+    final out = await service(p).export(tmp(p), notebookId: id, notebookName: name);
+    final entry = cloud.files.values.singleWhere((f) => f.name == out.name);
+    return (File('${p.dir.path}/${out.name}')..writeAsBytesSync(entry.bytes), out.missing);
+  }
 
-  test('the mood goes along in an export; files from before moods import with none', () async {
-    await a.store.save(NoteInput(day: day, title: '有心情', body: NoteBody.empty, mood: Mood.calm));
-    await a.store.save(NoteInput(day: day.addDays(1), title: '沒心情', body: NoteBody.empty));
-    final data = await a.export.buildData();
-    final rows = (data['notes']! as List).cast<Map>();
-    expect(rows.map((r) => r['mood']), ['calm', null]);
+  Future<ImportResult> importTo(Phone p, File file) async {
+    final opened = await service(p).open(file, tmp(p, 'in'));
+    final r = await service(p).apply(opened.data, opened.files);
+    if (tmp(p, 'in').existsSync()) tmp(p, 'in').deleteSync(recursive: true);
+    return r;
+  }
 
-    final opened = await b.export.open(await exportFrom(a), Directory('${b.dir.path}/tmp'));
-    await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
-    expect((await b.store.noteOn(day))!.mood, Mood.calm);
-    expect((await b.store.noteOn(day.addDays(1)))!.mood, isNull);
-  });
+  Future<Map<String, Object?>> dataIn(Phone p, File file) async {
+    final opened = await service(p).open(file, tmp(p, 'look'));
+    tmp(p, 'look').deleteSync(recursive: true);
+    return opened.data;
+  }
 
-  List<String> filesOn(_Phone p) => [
-        for (final e in p.dir.listSync(recursive: true))
-          if (e is File) e.path.substring(p.dir.path.length + 1),
-      ];
+  /// The sample's files, by their path inside an export.
+  final sample = (jsonDecode(File('test/fixtures/export_v1.json').readAsStringSync()) as Map).cast<String, Object?>();
+  final sampleFiles = {
+    for (final n in (sample['notes']! as List).cast<Map>())
+      for (final f in NoteBody.media(n['body'] as String))
+        '${f.kind.folder}/${f.name}': List.generate(f.bytes ?? 40, (i) => (i * 7 + f.name.codeUnitAt(35)) % 256),
+  };
 
-  group('images and videos that are only in the cloud', () {
-    late VideoRef video;
-    late String image;
-    final videoBytes = List.generate(40000, (i) => i % 239), coverBytes = List.generate(700, (i) => i % 233);
+  test('the format is the one of the sample: imported and exported again, nothing differs', () async {
+    expect(sample['format_version'], ExportService.formatVersion);
+    expect({for (final n in sampleFiles.keys) n.split('/').first}, {for (final k in MediaKind.values) k.folder});
+    final r = await importTo(a, zipOf(a, 'sample.zip', sample, sampleFiles));
+    expect((r.added, r.missing), (2, 0));
 
-    /// Phone A wrote a note with an image and a video and uploaded both; phone B has the text.
-    setUp(() async {
-      image = Store.newId();
-      video = VideoRef(id: Store.newId(), coverId: Store.newId(), width: 10, height: 10, durationMs: 4000);
-      for (final (file, bytes) in [
-        (a.store.imageFile(image), coverBytes),
-        (a.store.imageFile(video.coverId), coverBytes),
-        (a.store.videoFile(video.id), videoBytes),
-      ]) {
-        await file.parent.create(recursive: true);
-        await file.writeAsBytes(bytes);
-        // Long ago, so that it doesn't stay on the phone once the cloud has it.
-        await file.setLastModified(DateTime.now().subtract(const Duration(days: 30)));
-      }
-      await a.store.addImage(image);
-      await a.store.addImage(video.coverId);
-      await a.store.addVideo(video.id);
-      await a.store.save(NoteInput(
-          day: day,
-          title: '都有',
-          body: jsonEncode([
-            {'insert': '都有\n'},
-            {'insert': {NoteBody.imageType: ImageRef(image, 10, 10).encode()}},
-            {'insert': {NoteBody.videoType: video.encode()}},
-            {'insert': '\n'},
-          ])));
-      await a.sync.setNotesOn(true);
-      await a.sync.setMediaOn(true);
-      await b.sync.setNotesOn(true);
-    });
-
-    /// Imports [file] on a phone that has nothing yet and checks the media that came with it.
-    Future<void> expectWhole(File file) async {
-      final fresh = await _Phone.create(cloud);
-      addTearDown(fresh.dispose);
-      final opened = await fresh.export.open(file, Directory('${fresh.dir.path}/tmp'));
-      await fresh.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
-      expect(await fresh.store.imageFile(image).readAsBytes(), coverBytes);
-      expect(await fresh.store.imageFile(video.coverId).readAsBytes(), coverBytes);
-      expect(await fresh.store.videoFile(video.id).readAsBytes(), videoBytes);
+    final (file, missing) = await exportFrom(a);
+    expect(missing, 0);
+    expect(utf8.decode(file.readAsBytesSync().sublist(0, 6)), isNot(startsWith('PK')));
+    final opened = await service(b).open(file, tmp(b));
+    // The time a notebook changed is the import's own, so that it reaches the other phones.
+    Object? plain(Map<String, Object?> d) => {
+          ...d,
+          'notebooks': [for (final m in (d['notebooks']! as List).cast<Map>()) {...m, 'changed_at': m['changed_at'] == 0}],
+        };
+    expect(jsonEncode(plain(opened.data)), jsonEncode(plain(sample)), reason: 'the same fields, in the same order');
+    for (final MapEntry(:key, :value) in sampleFiles.entries) {
+      expect(md5.convert(File('${opened.files.path}/$key').readAsBytesSync()), md5.convert(value), reason: key);
     }
+  });
+
+  test('an export brings everything to another phone, and is readable by nobody else', () async {
+    await importTo(a, zipOf(a, 'sample.zip', sample, sampleFiles));
+    final (file, _) = await exportFrom(a);
+    expect(utf8.decode(file.readAsBytesSync(), allowMalformed: true), isNot(contains('戚風')));
+    final r = await importTo(b, file);
+    expect((r.files, r.added, r.updated, r.kept, r.missing), (1, 2, 0, 0, 0));
+    expect(await b.titles(), ['只有一行', '戚風蛋糕']);
+    final cake = (await b.store.byId(uid(11)))!;
+    expect((cake.starred, cake.tags.join('、'), cake.notebookId), (true, '甜點、週末', uid(1)));
+    expect((cake.createdAt, cake.updatedAt), (1700000002000, 1700000003000));
+    expect(await b.store.getSetting(Keys.userName), '小明');
+    expect({for (final f in b.files) if (f.startsWith('files/')) f.substring(6)}, sampleFiles.keys.toSet());
+    expect(tmp(a).listSync(), isEmpty, reason: 'nothing of the work stays on the phone');
+  });
+
+  test('what is in the trash stays out', () async {
+    final n = await a.write('丟掉的');
+    await a.write('留著的');
+    await a.store.trashNotes([n.id]);
+    final (file, _) = await exportFrom(a);
+    expect([for (final m in ((await dataIn(a, file))['notes']! as List).cast<Map>()) m['title']], ['留著的']);
+  });
+
+  test('one notebook: only its notes and files, and nothing about the rest', () async {
+    await importTo(a, zipOf(a, 'sample.zip', sample, sampleFiles));
+    await a.put(shrunk(90));
+    await a.write('別本的', bodyOf([picture(90)]));
+    final (file, _) = await exportFrom(a, id: uid(1), name: '食譜/甜點');
+    expect(file.path.split('/').last, startsWith('全知筆記_食譜_甜點_'));
+    final opened = await service(b).open(file, tmp(b));
+    expect(opened.data.keys, ['format_version', 'notebooks', 'notes']);
+    expect([for (final m in (opened.data['notebooks']! as List).cast<Map>()) m['id']], [uid(1)]);
+    expect([for (final m in (opened.data['notes']! as List).cast<Map>()) m['id']], [uid(11)]);
+    expect(File('${opened.files.path}/images/${uid(90)}.jpg').existsSync(), isFalse);
+  });
+
+  test('the room it says it needs covers the files twice', () async {
+    await importTo(a, zipOf(a, 'sample.zip', sample, sampleFiles));
+    final all = await service(a).roomNeeded();
+    expect(all, greaterThan(2 * sampleFiles.values.fold(0, (n, f) => n + f.length)));
+    expect(await service(a).roomNeeded(notebookId: 'default'), lessThan(all));
+  });
+
+  group('files that are only in the cloud', () {
+    setUp(() async {
+      await a.put(shrunk(1));
+      await a.put(shrunk(2));
+      await a.write('兩張圖', bodyOf([picture(1), picture(2)]));
+      await a.sync.setNotesOn(true, media: true);
+      await a.later(const Duration(days: 30));
+      await a.sync.syncNow();
+      expect(a.files, isEmpty);
+    });
 
     test('are in the export, and none of them stays on the phone', () async {
-      for (final phone in [a, b]) {
-        var most = 0;
-        cloud.beforeDownload = (_) async {
-          final media = filesOn(phone).where((f) => f.endsWith('.jpg') || f.endsWith('.mp4'));
-          if (media.length > most) most = media.length;
-        };
-        final (:name, :missing) = await phone.export.export(Directory('${phone.dir.path}/tmp'));
-        expect(missing, 0);
-        expect(filesOn(phone), isEmpty);
-        expect(most, 0, reason: 'each is gone before the next one is downloaded');
-        final file = File('${phone.dir.path}/$name')
-          ..writeAsBytesSync(cloud.files.values.singleWhere((f) => f.name == name).bytes);
-        await expectWhole(file);
-        file.deleteSync();
-        cloud.files.removeWhere((_, f) => f.name == name);
-      }
-    });
-
-    test('one that can\'t be had now stops the export with a message and leaves no image or video', () async {
-      final gone = cloud.files.entries.singleWhere((e) => e.value.name == '${video.id}.mp4').key;
-      var tries = 0;
-      cloud.beforeDownload = (id) async {
-        if (id != gone) return;
-        tries++;
-        throw const CloudError('network', '連不上');
-      };
-      final tmp = Directory('${a.dir.path}/tmp');
-      await expectLater(a.export.export(tmp),
-          throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('影片'))));
-      expect(tries, 3);
-      expect(filesOn(a).where((f) => f.endsWith('.jpg') || f.endsWith('.mp4')), isEmpty);
-    });
-
-    test('a connection that drops now and then doesn\'t cost the export', () async {
-      var downloads = 0;
-      cloud.beforeDownload = (_) async {
-        if ((++downloads).isOdd) throw const CloudError('network', '連不上');
-      };
-      final (:name, :missing) = await a.export.export(Directory('${a.dir.path}/tmp'));
+      final (file, missing) = await exportFrom(a);
       expect(missing, 0);
-      final file = File('${a.dir.path}/$name')
-        ..writeAsBytesSync(cloud.files.values.singleWhere((f) => f.name == name).bytes);
-      cloud.beforeDownload = null;
-      await expectWhole(file);
+      final opened = await service(b).open(file, tmp(b));
+      expect(File('${opened.files.path}/images/${uid(1)}.jpg').readAsStringSync(), 'content of ${uid(1)}.jpg');
+      expect([for (final f in a.files) if (!f.startsWith('全知筆記')) f], isEmpty);
     });
 
-    test('one the cloud doesn\'t have any more is left out and counted; everything else is exported', () async {
-      cloud.files.removeWhere((_, f) => f.name == '${video.id}.mp4');
-      final (:name, :missing) = await a.export.export(Directory('${a.dir.path}/tmp'));
+    test('one that can\'t be had now stops the export with a message', () async {
+      cloud.failDownloadsHalfway = true;
+      await expectLater(service(a).export(tmp(a)),
+          throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('下載不到'))));
+      expect(cloud.files.values.where((f) => f.name.endsWith('.akn')), isEmpty);
+    });
+
+    test('one the cloud doesn\'t have any more is left out and counted, when exporting and when importing', () async {
+      cloud.files.removeWhere((_, f) => f.name == '${uid(1)}.jpg');
+      final (file, missing) = await exportFrom(a);
       expect(missing, 1);
-      final fresh = await _Phone.create(cloud);
-      addTearDown(fresh.dispose);
-      final file = File('${a.dir.path}/$name')
-        ..writeAsBytesSync(cloud.files.values.singleWhere((f) => f.name == name).bytes);
-      final opened = await fresh.export.open(file, Directory('${fresh.dir.path}/tmp'));
-      await fresh.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
-      expect(await fresh.store.imageFile(image).readAsBytes(), coverBytes);
-      expect(await fresh.store.videoFile(video.id).exists(), isFalse);
+      final other = await Phone.create(FakeCloud());
+      addTearDown(other.dispose);
+      final opened = await service(a).open(file, tmp(a, 'in'));
+      final r = await service(other).apply(opened.data, opened.files);
+      expect((r.added, r.missing), (1, 1));
     });
 
     test('an import brings a file back that the table only remembers as being in the cloud', () async {
-      final (:name, missing: _) = await a.export.export(Directory('${a.dir.path}/tmp'));
-      final file = File('${a.dir.path}/$name')
-        ..writeAsBytesSync(cloud.files.values.singleWhere((f) => f.name == name).bytes);
-      // The switch is off; the user deletes the folder in Drive, then the note by mistake.
-      await a.sync.setMediaOn(false);
-      await a.sync.setNotesOn(false);
-      cloud.files.removeWhere((_, f) => f.name.endsWith('.jpg') || f.name.endsWith('.mp4'));
-      for (final f in a.dir.listSync(recursive: true).whereType<File>()) {
-        f.setLastModifiedSync(DateTime.now().subtract(const Duration(hours: 1)));
-      }
-      await a.store.delete((await a.store.noteOn(day))!.id);
-      expect(await a.store.imageFile(image).exists(), isFalse);
-      final opened = await a.export.open(file, Directory('${a.dir.path}/tmp'));
-      // The deleted note is newer than the one in the file: as on a phone where it isn't known.
-      await a.store.db.delete(a.store.db.notes).go();
-      await a.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
-      expect(await a.store.imageFile(image).readAsBytes(), coverBytes);
-      expect(await a.store.videoFile(video.id).readAsBytes(), videoBytes);
-    });
-
-    test('one kept for looking at is used, and is not kept longer for it', () async {
-      final shown = (await b.sync.resolveImage(image))!;
-      final seen = DateTime.now().subtract(const Duration(days: 5));
-      await shown.setLastModified(seen);
-      var downloads = 0;
-      cloud.beforeDownload = (_) async => downloads++;
-      await b.export.export(Directory('${b.dir.path}/tmp'));
-      expect(downloads, 2, reason: 'only the cover and the video');
-      expect((await shown.lastModified()).difference(seen).inMinutes, 0);
+      final (file, _) = await exportFrom(a);
+      cloud.files.removeWhere((_, f) => f.name.endsWith('.jpg'));
+      await a.store.deleteForGood([(await a.notes()).single.id]);
+      await importTo(a, file);
+      await a.sync.syncNow();
+      expect({for (final f in cloud.files.values) if (f.name.endsWith('.jpg')) f.name}, {'${uid(1)}.jpg', '${uid(2)}.jpg'});
     });
   });
 
-  test('an image the sync frees between being found and being packed is in the export all the same', () async {
-    final id = Store.newId();
-    final file = a.store.imageFile(id);
-    await file.parent.create(recursive: true);
-    await file.writeAsBytes([1, 2, 3]);
-    await a.store.addImage(id);
-    cloud.files['up'] = FakeEntry('$id.jpg', [1, 2, 3], {}, appData: false, folder: 'folder:全知筆記/圖片');
-    await a.store.setMediaCloud(id, fileId: 'up', md5: null);
-    final zip = '${a.dir.path}/out.zip';
-    final encoder = ZipFileEncoder()..create(zip);
-    final done = await a.sync.withFile(id, MediaKind.image, Directory('${a.dir.path}/tmp'), (found) async {
-      if (found.path == file.path) await file.delete();
-      await encoder.addFile(found, 'images/$id.jpg');
-    });
-    await encoder.close();
-    expect(done, Fetched.ok);
-    final input = InputFileStream(zip);
-    final archive = ZipDecoder().decodeStream(input);
-    expect([for (final f in archive) f.name], ['images/$id.jpg'], reason: 'the failed attempt left no half entry');
-    expect(archive.first.content, [1, 2, 3]);
-    await input.close();
+  test('imported files don\'t stay on the phone once the cloud has them: nobody looked at them yet', () async {
+    await b.sync.setNotesOn(true, media: true);
+    await importTo(b, zipOf(b, 'sample.zip', sample, sampleFiles));
+    expect(b.files.where((f) => f.startsWith('files/')), hasLength(sampleFiles.length));
+    await b.sync.syncNow();
+    expect(b.sync.state, SyncState.ok);
+    expect([for (final f in b.files) if (!f.endsWith('.zip')) f], isEmpty);
+    expect({for (final f in cloud.files.values) if (!f.appData) f.name},
+        {for (final k in sampleFiles.keys) k.split('/').last});
   });
 
-  test('videos are exported and imported with their covers', () async {
-    const ref = VideoRef(id: 'video-1', coverId: 'cover-1', width: 10, height: 10, durationMs: 4000);
-    final video = a.store.videoFile(ref.id), cover = a.store.imageFile(ref.coverId);
-    await video.parent.create(recursive: true);
-    await cover.parent.create(recursive: true);
-    await video.writeAsBytes(List.generate(200000, (i) => i % 199));
-    await cover.writeAsBytes(List.generate(800, (i) => i % 197));
-    await a.store.addVideo(ref.id);
-    await a.store.addImage(ref.coverId);
-    final body = jsonEncode([
-      {'insert': {NoteBody.videoType: ref.encode()}},
-      {'insert': '\n'},
-    ]);
-    await a.store.save(NoteInput(day: day, title: '影片', body: body));
-
-    final file = await exportFrom(a);
-    final opened = await b.export.open(file, Directory('${b.dir.path}/tmp'));
-    expect(opened.data['format_version'], ExportService.formatVersion);
-    final result = await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
-    expect((result.added, result.images, result.videos), (1, 1, 1));
-    expect(await b.store.videoFile(ref.id).readAsBytes(), List.generate(200000, (i) => i % 199));
-    expect(await b.store.imageFile(ref.coverId).readAsBytes(), List.generate(800, (i) => i % 197));
-    expect(MediaKind.of((await b.store.mediaRow(ref.id))!.kind), MediaKind.video);
-
-    // Importing the same file again copies nothing twice.
-    final again = await b.export.open(file, Directory('${b.dir.path}/tmp2'));
-    final second = await b.export.apply(again.data, again.images, again.videos, ImportConflict.keepPhone);
-    expect((second.added, second.videos), (0, 0));
-  });
-
-  test('imported images don\'t stay on the phone once the cloud has them: nobody looked at them yet', () async {
-    final from = Directory('${b.dir.path}/from')..createSync();
-    Map<String, Object?> note(int n) {
-      File('${from.path}/i$n.jpg').writeAsBytesSync([1, 2, n]);
-      return {
-        'id': 'd$n',
-        'day': '${day.addDays(n)}',
-        'title': '圖 $n',
-        'body': jsonEncode([
-          {'insert': {NoteBody.imageType: ImageRef('i$n', 1, 1).encode()}},
-          {'insert': '\n'},
-        ]),
-        'created_at': 1,
-        'updated_at': 2,
-      };
-    }
-
-    final data = {
-      'format_version': ExportService.formatVersion,
-      'notes': [for (var n = 0; n < 3; n++) note(n)],
-    };
-    await b.export.apply(data, from, from, ImportConflict.keepPhone);
-    from.deleteSync(recursive: true);
-    await b.sync.resolveImage('i1'); // this one was opened before it went up
-    await b.sync.setMediaOn(true);
-    expect(cloud.files.values.where((f) => f.name.endsWith('.jpg')), hasLength(3));
-    expect(filesOn(b), ['cache/i1.jpg']);
-  });
-
-  test('an image that can\'t be put on the phone leaves no half file behind', () async {
-    final from = Directory('${b.dir.path}/from')..createSync();
-    File('${from.path}/i1.jpg').writeAsBytesSync([1, 2, 3]);
+  test('a file that can\'t be put on the phone leaves no half file behind, and no note that lacks it', () async {
     // Something in its place: the copy arrives, but can't get its name.
-    await Directory(b.store.imageFile('i1').path).create(recursive: true);
-    final data = {
-      'format_version': ExportService.formatVersion,
-      'notes': [
-        {
-          'id': 'd1',
-          'day': '$day',
-          'title': '圖',
-          'body': jsonEncode([
-            {'insert': {NoteBody.imageType: const ImageRef('i1', 1, 1).encode()}},
-            {'insert': '\n'},
-          ]),
-          'created_at': 1,
-          'updated_at': 2,
-        }
-      ],
-    };
-    await expectLater(b.export.apply(data, from, from, ImportConflict.keepPhone), throwsA(isA<FileSystemException>()));
-    expect(b.store.imagesDir.listSync().whereType<File>(), isEmpty);
+    Directory('${b.store.mediaFile(shrunk(1)).path}/x').createSync(recursive: true);
+    final pkg = zipOf(b, 'p.zip', dataWith([note(5, '圖', body: bodyOf([picture(1)]))]), {'images/${uid(1)}.jpg': [1, 2, 3]});
+    await expectLater(importTo(b, pkg), throwsA(isA<FileSystemException>()));
+    expect(b.files.where((f) => f.startsWith('files/')), isEmpty);
+    expect(await b.store.byId(uid(5)), isNull);
   });
 
-  test('a video the other phone hasn\'t uploaded yet is left out and counted', () async {
-    const ref = VideoRef(id: 'video-2', coverId: 'cover-2', width: 10, height: 10, durationMs: 4000);
-    final cover = a.store.imageFile(ref.coverId);
-    await cover.parent.create(recursive: true);
-    await cover.writeAsBytes([1, 2, 3]);
-    await a.store.addImage(ref.coverId);
-    final body = jsonEncode([
-      {'insert': {NoteBody.videoType: ref.encode()}},
-      {'insert': '\n'},
-    ]);
-    await a.store.save(NoteInput(day: day, title: '影片', body: body));
-    final (name: _, :missing) = await a.export.export(Directory('${a.dir.path}/tmp'));
-    expect(missing, 1);
+  group('a note the phone has already', () {
+    Future<ImportResult> bring(String title, int updated) =>
+        importTo(b, zipOf(b, '$title.zip', dataWith([note(5, title, updated: updated)])));
+
+    test('the newer one wins, whichever it is', () async {
+      expect((await bring('第一版', 100)).added, 1);
+      final same = await bring('同一版', 100);
+      expect((same.added, same.updated, same.kept), (0, 0, 1));
+      expect((await bring('舊的', 50)).kept, 1);
+      expect((await b.store.byId(uid(5)))!.title, '第一版');
+      expect((await bring('新的', 200)).updated, 1);
+      expect((await b.store.byId(uid(5)))!.title, '新的');
+    });
+
+    test('one that was deleted for good comes back', () async {
+      await bring('刪掉的', 100);
+      await b.store.trashNotes([uid(5)]);
+      await b.store.deleteForGood([uid(5)]);
+      expect((await bring('刪掉的', 100)).added, 1);
+      expect(await b.titles(), ['刪掉的']);
+    });
   });
 
-  test('a day that already has another note: keep the phone one, or replace it', () async {
-    await a.store.save(NoteInput(day: day, title: '匯出的', body: NoteBody.empty));
-    final file = await exportFrom(a);
-    await b.store.save(NoteInput(day: day, title: '手機上的', body: NoteBody.empty));
-    final opened = await b.export.open(file, Directory('${b.dir.path}/tmp'));
-    expect(await b.export.conflicts(opened.data), [day]);
-    expect((await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone)).kept, 1);
-    expect((await b.store.noteOn(day))!.title, '手機上的');
-    // An image that was just taken out of a note still open for editing: undo can bring it back.
-    final taken = b.store.imageFile('taken-out');
-    await taken.parent.create(recursive: true);
-    await taken.writeAsBytes([1]);
-    await taken.setLastModified(DateTime.now().subtract(const Duration(minutes: 5)));
-    expect((await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.useImported)).replaced, 1);
-    expect((await b.store.noteOn(day))!.title, '匯出的');
-    expect(await taken.exists(), isTrue);
+  group('notebooks', () {
+    Map<String, Object?> book(Object id, String name) =>
+        {'id': id, 'name': name, 'starred': false, 'created_at': 1, 'changed_at': 2};
+
+    test('one with the same name is the same one', () async {
+      final mine = await b.store.createNotebook('食譜');
+      await importTo(b, zipOf(b, 'p.zip', dataWith([note(5, '蛋糕', book: uid(1))], books: [book(uid(1), '食譜')])));
+      expect((await b.store.byId(uid(5)))!.notebookId, mine);
+      expect((await b.store.watchNotebooks().first).where((n) => n.name == '食譜'), hasLength(1));
+    });
+
+    test('a note of one that isn\'t in the file goes to the default one', () async {
+      await importTo(b, zipOf(b, 'p.zip', dataWith([note(5, '蛋糕', book: uid(1))])));
+      expect((await b.store.byId(uid(5)))!.notebookId, await b.store.defaultNotebook());
+    });
   });
 
-  test('a file from another Google account, a tampered file, and a non-export file are refused', () async {
-    await a.store.save(NoteInput(day: day, title: 'x', body: NoteBody.empty));
-    final file = await exportFrom(a);
-
+  test('a file from another Google account, a damaged one, and one that isn\'t ours are refused', () async {
+    await a.write('x');
+    final (file, _) = await exportFrom(a);
+    Matcher says(String what) => throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains(what)));
     final bytes = file.readAsBytesSync();
-    final tampered = File('${b.dir.path}/t.akn')..writeAsBytesSync([...bytes]..[bytes.length - 5] ^= 1);
-    await expectLater(b.export.open(tampered, Directory('${b.dir.path}/tmp')),
-        throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('損壞'))));
-
-    final other = File('${b.dir.path}/other.txt')..writeAsStringSync('hello');
-    await expectLater(b.export.open(other, Directory('${b.dir.path}/tmp')), throwsA(isA<ExportProblem>()));
-
+    final damaged = File('${b.dir.path}/t.akn')..writeAsBytesSync([...bytes]..[bytes.length - 5] ^= 1);
+    await expectLater(service(b).open(damaged, tmp(b)), says('損壞'));
+    await expectLater(service(b).open(File('${b.dir.path}/o.txt')..writeAsStringSync('hello'), tmp(b)), says('不是'));
+    await expectLater(service(b).open(zipOf(b, 'photos.zip', null, {'a.jpg': [1]}), tmp(b)), says('不是'));
+    await expectLater(service(b).open(zipOf(b, 'new.zip', dataWith([], version: 2)), tmp(b)), says('更新'));
     cloud.files.removeWhere((_, f) => f.name.startsWith('akn_key_'));
-    await expectLater(b.export.open(file, Directory('${b.dir.path}/tmp')),
-        throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('帳號'))));
+    await expectLater(service(b).open(file, tmp(b)), says('帳號'));
   });
 
-  group('files in an older format', () {
-    const uuid = '6f1c2a9e-3b4d-4e8f-9a1b-2c3d4e5f6a71';
-    File oldPackage(int version, {String? name}) {
-      final bytes = utf8.encode(jsonEncode({
-        'format_version': version,
-        'user_name': '小明',
-        'notes': [
-          {'id': uuid, 'day': '$day', 'title': '舊的', 'body': NoteBody.empty, 'created_at': 1, 'updated_at': 2},
-        ],
-      }));
-      final archive = Archive()
-        ..addFile(ArchiveFile('data.json', bytes.length, bytes))
-        ..addFile(ArchiveFile('images/i-old.jpg', 3, [1, 2, 3]));
-      return File('${b.dir.path}/${name ?? 'old$version.zip'}')..writeAsBytesSync(ZipEncoder().encode(archive));
-    }
-
-    test('are converted by the server before importing; only data.json is sent', () async {
-      for (final version in [1, 2]) {
-        final opened = await b.export.open(oldPackage(version), Directory('${b.dir.path}/tmp$version'));
-        expect(opened.data['format_version'], ExportService.formatVersion);
-        expect(((opened.data['notes']! as List).single as Map)['mood'], isNull);
-      }
-      expect(b.api.sent.map((d) => d['format_version']), [1, 2]);
-      expect(b.api.sent.every((d) => d.keys.toSet().containsAll({'format_version', 'user_name', 'notes'}) && d.length == 3),
-          isTrue, reason: 'data.json only: images and videos never go to the server');
-      final opened = await b.export.open(oldPackage(2, name: 'again.zip'), Directory('${b.dir.path}/tmp3'));
-      await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
-      final d = (await b.store.noteOn(day))!;
-      expect((d.title, d.mood), ('舊的', null));
-    });
-
-    test('a file in the current format is not sent', () async {
-      await a.store.save(NoteInput(day: day, title: '新的', body: NoteBody.empty, mood: Mood.nervous));
-      final opened = await b.export.open(await exportFrom(a), Directory('${b.dir.path}/tmp'));
-      await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
-      expect(b.api.sent, isEmpty);
-      expect((await b.store.noteOn(day))!.mood, Mood.nervous);
-    });
-
-    test('what the server refuses becomes a sentence for the user', () async {
-      Future<void> expectSays(Object error, String words) async {
-        b.api.error = error;
-        await expectLater(b.export.open(oldPackage(2), Directory('${b.dir.path}/tmp')),
-            throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains(words))));
-      }
-
-      await expectSays(const ApiError(429, 'daily_limit', '今天的轉換次數已經用完'), '明天再試');
-      await expectSays(const ApiError(422, 'invalid_file', '檔案內容不符合格式'), '不符合格式');
-      await expectSays(const ApiError(0, 'network', '無法連線到伺服器，請確認網路後再試'), '無法連線');
-      await expectSays(const NotSignedIn(), '登入');
-      expect(await b.store.noteOn(day), isNull);
-    });
-  });
-
-  test('the export matches the format the server checks (its sample of format 3 is test/fixtures/export_v3.json)',
-      () async {
-    final sample = (jsonDecode(File('test/fixtures/export_v3.json').readAsStringSync()) as Map).cast<String, Object?>();
-    expect(sample['format_version'], ExportService.formatVersion);
-    final bytes = utf8.encode(jsonEncode(sample));
-    final archive = Archive()..addFile(ArchiveFile('data.json', bytes.length, bytes));
-    final pkg = File('${b.dir.path}/sample.zip')..writeAsBytesSync(ZipEncoder().encode(archive));
-    final opened = await b.export.open(pkg, Directory('${b.dir.path}/tmp'));
-    await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
-    expect(b.api.sent, isEmpty);
-    final notes = (sample['notes']! as List).cast<Map>();
-    for (final d in notes) {
-      final mine = (await b.store.noteOn(Day.parse(d['day'] as String)))!;
-      expect((mine.id, mine.title, mine.mood?.code), (d['id'], d['title'], d['mood']));
-    }
-
-    // Exporting them again writes the same fields, in the same order.
-    final data = await b.export.buildData();
-    expect(data.keys.toList(), sample.keys.toList());
-    for (final (i, d) in (data['notes']! as List).cast<Map>().indexed) {
-      expect(d.keys.toList(), notes[i].keys.toList());
-      expect(d, notes[i]);
-    }
+  test('paths in a package that lead elsewhere are ignored', () async {
+    final pkg = zipOf(b, 'p.zip', dataWith([]), {'images/../../out.jpg': [1], 'other/x.jpg': [1], 'images/${uid(1)}.jpg': [1]});
+    final opened = await service(b).open(pkg, tmp(b));
+    expect([for (final f in opened.files.listSync(recursive: true).whereType<File>()) f.path.split('/').last], ['${uid(1)}.jpg']);
+    expect(pkg.existsSync(), isTrue);
   });
 
   group('several files at once', () {
-    File package(String name, Map<String, Object?> note) {
-      final bytes = utf8.encode(jsonEncode({
-        'format_version': ExportService.formatVersion,
-        'user_name': null,
-        'notes': [note],
-      }));
-      final archive = Archive()..addFile(ArchiveFile('data.json', bytes.length, bytes));
-      return File('${b.dir.path}/$name')..writeAsBytesSync(ZipEncoder().encode(archive));
-    }
-
-    Map<String, Object?> note(String id, Day on, String title) =>
-        {'id': id, 'day': '$on', 'title': title, 'body': NoteBody.empty, 'created_at': 1, 'updated_at': 2};
-
     var folders = 0;
-    Future<Directory> scratch() async => Directory('${b.dir.path}/scratch/${folders++}');
-    String reason(Object e) => e is ExportProblem ? e.message : '$e';
+    Future<Directory> scratch() async => Directory('${b.dir.path}/scratch/${folders++}')..createSync(recursive: true);
 
-    setUp(() => folders = 0);
-
-    test('every file is imported, one after another', () async {
+    test('one that can\'t be imported is left out with its reason; the others come in', () async {
       final files = [
-        package('1.zip', note('d1', day, '一')),
-        package('2.zip', note('d2', day.addDays(1), '二')),
-        package('3.zip', note('d3', day.addDays(2), '三')),
+        zipOf(b, '1.zip', dataWith([note(1, '一')])),
+        File('${b.dir.path}/broken.zip')..writeAsStringSync('not an export'),
+        zipOf(b, '3.zip', dataWith([note(3, '三')])),
       ];
       final read = <String>[], order = <int>[];
-      final result = await b.export.importAll(
-        files,
-        scratch: scratch,
-        reason: reason,
-        onFile: order.add,
-        afterRead: (f) async => read.add(f.path),
-        onConflict: (_, _) async => fail('no day has another note'),
-      );
-      expect((result.files, result.added), (3, 3));
-      expect(result.skipped, isEmpty);
+      final r = await service(b).importAll(files,
+          scratch: scratch,
+          reason: (e) => e is ExportProblem ? e.message : '$e',
+          onFile: order.add,
+          afterRead: (f) async => read.add(f.path));
+      expect((r.files, r.added), (2, 2));
+      expect([for (final s in r.skipped) (s.name, s.reason)], [('broken.zip', '這不是全知筆記的匯出檔')]);
       expect(order, [0, 1, 2]);
-      expect(read, [for (final f in files) f.path]);
-      expect([for (var i = 0; i < 3; i++) (await b.store.noteOn(day.addDays(i)))!.title], ['一', '二', '三']);
-      expect(Directory('${b.dir.path}/scratch').listSync(), isEmpty, reason: 'no file stays taken apart');
-    });
-
-    test('a file that can\'t be imported is left out with its reason; the others still come in', () async {
-      final broken = File('${b.dir.path}/broken.zip')..writeAsStringSync('not an export');
-      final files = [
-        package('1.zip', note('d1', day, '一')),
-        broken,
-        package('3.zip', note('d3', day.addDays(2), '三')),
-      ];
-      final read = <String>[];
-      final result = await b.export.importAll(
-        files,
-        scratch: scratch,
-        reason: reason,
-        afterRead: (f) async => read.add(f.path),
-        onConflict: (_, _) async => fail('no day has another note'),
-      );
-      expect((result.files, result.added), (2, 2));
-      expect([for (final s in result.skipped) (s.name, s.reason)], [('broken.zip', '這不是全知筆記的匯出檔')]);
       expect(read, [for (final f in files) f.path], reason: 'a refused file is handed back too, so its copy can go');
-      expect((await b.store.noteOn(day))!.title, '一');
-      expect((await b.store.noteOn(day.addDays(2)))!.title, '三');
-    });
-
-    test('each file with a day that already has another note is asked about on its own', () async {
-      await b.store.save(NoteInput(day: day, title: '手機上的一', body: NoteBody.empty));
-      await b.store.save(NoteInput(day: day.addDays(1), title: '手機上的二', body: NoteBody.empty));
-      await b.store.save(NoteInput(day: day.addDays(2), title: '手機上的三', body: NoteBody.empty));
-      final files = [
-        package('1.zip', note('d1', day, '匯入的一')),
-        package('2.zip', note('d2', day.addDays(1), '匯入的二')),
-        package('3.zip', note('d3', day.addDays(2), '匯入的三')),
-        package('4.zip', note('d4', day.addDays(3), '匯入的四')),
-      ];
-      final asked = <String>[];
-      final answers = [ImportConflict.useImported, null, ImportConflict.keepPhone];
-      final result = await b.export.importAll(
-        files,
-        scratch: scratch,
-        reason: reason,
-        onConflict: (f, days) async {
-          asked.add('${f.path.split('/').last}: ${days.join(' ')}');
-          return answers[asked.length - 1];
-        },
-      );
-      expect(asked, ['1.zip: $day', '2.zip: ${day.addDays(1)}', '3.zip: ${day.addDays(2)}']);
-      expect((result.files, result.added, result.replaced, result.kept), (3, 1, 1, 1));
-      expect([for (final s in result.skipped) (s.name, s.reason)], [('2.zip', ImportSkipped.declined)]);
-      expect([for (var i = 0; i < 4; i++) (await b.store.noteOn(day.addDays(i)))!.title],
-          ['匯入的一', '手機上的二', '手機上的三', '匯入的四']);
+      expect(await b.titles(), ['一', '三']);
+      expect(Directory('${b.dir.path}/scratch').listSync(), isEmpty, reason: 'no file stays taken apart');
     });
   });
 
-  test('a transfer package (the export zip, not encrypted) imports; other zips are refused', () async {
-    File zipOf(String name, Map<String, List<int>> entries) {
-      final archive = Archive();
-      entries.forEach((n, bytes) => archive.addFile(ArchiveFile(n, bytes.length, bytes)));
-      return File('${b.dir.path}/$name')..writeAsBytesSync(ZipEncoder().encode(archive));
-    }
-
-    const ref = VideoRef(id: 'v-pkg', coverId: 'c-pkg', width: 10, height: 10, durationMs: 4000);
-    final body = jsonEncode([
-      {'insert': '搬過來的\n'},
-      {'insert': {NoteBody.imageType: const ImageRef('i-pkg', 10, 10).encode()}},
-      {'insert': '\n'},
-      {'insert': {NoteBody.videoType: ref.encode()}},
-      {'insert': '\n'},
-    ]);
-    Map<String, Object?> data(int version) => {
-          'format_version': version,
-          'user_name': null,
-          'notes': [
-            {'id': 'd-pkg', 'day': '$day', 'title': '搬家', 'body': body, 'created_at': 1, 'updated_at': 2},
-          ],
-        };
-    final pkg = zipOf('pkg.zip', {
-      'data.json': utf8.encode(jsonEncode(data(ExportService.formatVersion))),
-      'images/i-pkg.jpg': [1, 2, 3],
-      'images/c-pkg.jpg': [4, 5],
-      'videos/v-pkg.mp4': List.generate(5000, (i) => i % 251),
-    });
-
-    final opened = await b.export.open(pkg, Directory('${b.dir.path}/tmp'));
-    final result = await b.export.apply(opened.data, opened.images, opened.videos, ImportConflict.keepPhone);
-    expect((result.added, result.images, result.videos), (1, 2, 1));
-    expect((await b.store.noteOn(day))!.title, '搬家');
-    expect(await b.store.videoFile(ref.id).readAsBytes(), List.generate(5000, (i) => i % 251));
-    expect(pkg.existsSync(), isTrue, reason: 'open() leaves the file alone: the import page removes a picker\'s copy');
-
-    final notOurs = zipOf('photos.zip', {'a.jpg': [1, 2]});
-    await expectLater(b.export.open(notOurs, Directory('${b.dir.path}/tmp2')),
-        throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('不是'))));
-    final newer = zipOf('newer.zip', {'data.json': utf8.encode(jsonEncode(data(ExportService.formatVersion + 1)))});
-    await expectLater(b.export.open(newer, Directory('${b.dir.path}/tmp3')),
-        throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('更新'))));
+  test('a cloud that can\'t be reached is said as such, not as a damaged file', () async {
+    await a.write('x');
+    cloud.offline = true;
+    await expectLater(service(a).export(tmp(a)), throwsA(isA<CloudError>()));
   });
 }

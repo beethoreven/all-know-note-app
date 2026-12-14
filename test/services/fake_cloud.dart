@@ -39,6 +39,9 @@ class FakeCloud implements CloudStore {
   /// What happens while a file of the hidden area is being read.
   Future<void> Function()? beforeRead;
 
+  /// Creating a file in the hidden area waits for this (when set); it may throw to fail one.
+  Future<void> Function(String name)? beforeCreate;
+
   /// Files of the hidden area are stored, but the app never hears.
   bool loseAnswers = false;
 
@@ -59,6 +62,7 @@ class FakeCloud implements CloudStore {
   Future<CloudFile> createAppData(String name, Uint8List bytes, {Map<String, String> props = const {}}) async {
     _check();
     final id = _id();
+    await beforeCreate?.call(name);
     files[id] = FakeEntry(name, bytes, Map.of(props), appData: true);
     _answer();
     return files[id]!.toCloud(id);
@@ -98,6 +102,9 @@ class FakeCloud implements CloudStore {
   /// Uploads arrive with their last byte changed (damaged on the way).
   bool corruptUploads = false;
 
+  /// What the cloud says the MD5 of a file is, by name, whatever it sends.
+  Map<String, String> tellsMd5 = {};
+
   /// The cloud tells no MD5 of the files in the user's folders.
   bool tellsNoMd5 = false;
 
@@ -124,7 +131,7 @@ class FakeCloud implements CloudStore {
         id: id,
         name: f.name,
         size: f.size,
-        md5: tellsNoMd5 ? null : f.md5,
+        md5: tellsNoMd5 ? null : tellsMd5[f.name] ?? f.md5,
         createdAt: files[id]!.createdAt,
         trashed: trashed.contains(id) || trashedFolders.contains(files[id]!.folder),
         props: f.props);

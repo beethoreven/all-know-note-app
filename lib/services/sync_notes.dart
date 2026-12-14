@@ -101,7 +101,7 @@ extension _SyncNotes on SyncEngine {
       for (final e in files.entries)
         if (_isNews(e.value, mine[e.key])) e,
     ];
-    await SyncEngine._together(news, _atOnce, (e) async {
+    Future<void> bring(MapEntry<String, CloudFile> e) async {
       final v = mine[e.key], f = e.value;
       if (v != null && f.props['c'] == v.content && f.props['m'] == v.meta) {
         // Sent before without hearing back.
@@ -113,9 +113,21 @@ extension _SyncNotes on SyncEngine {
         complete = false;
         return;
       }
+      if (remote.contentRev != f.props['c'] || remote.metaRev != f.props['m']) {
+        // Written again since the listing, maybe together with a copy the listing doesn't show: see below.
+        complete = false;
+        _again = true;
+        return;
+      }
       down++;
       if (await _merge(remote)) conflicts++;
-    });
+    }
+
+    // ★ What is new before what changed, here and when uploading. Where two texts met, the phone that
+    //   noticed keeps one as a new note and changes the other. A phone that got only the change would
+    //   think nothing uses the files of the old text any more, and clear one that never went up.
+    await SyncEngine._together([for (final e in news) if (mine[e.key] == null) e], _atOnce, bring);
+    await SyncEngine._together([for (final e in news) if (mine[e.key] != null) e], _atOnce, bring);
 
     // Sent before and gone from the cloud (the user deleted the app's hidden data): they go up again.
     final gone = [for (final v in mine.values) if (v.cloudContent != null && !v.deleted && files[v.id] == null) v.id];
@@ -125,7 +137,7 @@ extension _SyncNotes on SyncEngine {
     }
 
     final changed = [for (final v in await _versions()) if (v.changed) v];
-    await SyncEngine._together(changed, _atOnce, (v) async {
+    Future<void> send(_Versions v) async {
       final row = await (store.db.select(store.db.notes)..where((t) => t.id.equals(v.id))).getSingle();
       final file = files[v.id];
       if (file == null && row.deleted) {
@@ -145,7 +157,10 @@ extension _SyncNotes on SyncEngine {
           : await cloud.updateAppData(file.id, bytes, props: props);
       await _agreed(row.id, row.contentRev, row.metaRev);
       up++;
-    });
+    }
+
+    await SyncEngine._together([for (final v in changed) if (files[v.id] == null) v], _atOnce, send);
+    await SyncEngine._together([for (final v in changed) if (files[v.id] != null) v], _atOnce, send);
     if (down > 0) await onNotesChanged?.call();
     AppLog.info('sync.notes', {'down': down, 'up': up, 'conflicts': conflicts, 'complete': complete});
     return complete;

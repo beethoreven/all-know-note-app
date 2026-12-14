@@ -172,6 +172,25 @@ void main() {
       expect(await b.titles(), ['共用']);
     });
 
+    test('a picture not uploaded yet survives a conflict that broke off half-way', () async {
+      final n = await a.write('共用', textBody('原本'));
+      await both();
+      final there = (await b.store.byId(n.id))!;
+      await a.put(image);
+      await a.write('共用', bodyOf([embed(image)]), n);
+      await a.sync.syncNow(); // Only the text: pictures stay on the phone with that switch off.
+      await b.write('共用', textBody('乙改'), there);
+      cloud.beforeCreate = (_) async => throw const CloudError('network', 'no');
+      await b.sync.syncNow();
+      await a.sync.syncNow();
+      await a.later(const Duration(days: 3));
+      await a.store.cleanupMedia();
+      cloud.beforeCreate = null;
+      await settle();
+      expect(a.files, {'files/images/${image.name}'});
+      expect(await a.titles(), ['共用', '共用（衝突副本）']);
+    });
+
     test('a star here and new text there both stay; of two stars the later counts', () async {
       final n = await a.write('共用', textBody('原本'));
       await both();
@@ -383,6 +402,12 @@ void main() {
         await a.later(const Duration(days: 30));
         await a.sync.syncNow();
         expect(a.files, {'files/images/${image.name}'});
+        cloud
+          ..tellsNoMd5 = false
+          ..corruptUploads = false;
+        await a.sync.syncNow();
+        expect(a.files, isEmpty);
+        expect(cloud.files.values.where((f) => f.name == image.name).single.bytes, utf8.encode('content of ${image.name}'));
       });
     }
 
@@ -445,6 +470,16 @@ void main() {
       expect(b.sync.notHad[image.id], Fetched.unreachable);
       cloud.failDownloadsHalfway = false;
       expect(b.files, isEmpty);
+      final good = cloud.files.values.singleWhere((f) => f.name == image.name);
+      final bytes = good.bytes;
+      cloud.beforeDownload = (_) async => good.bytes = [1, 2, 3];
+      cloud.tellsMd5 = {image.name: cloudFile(image).md5!};
+      expect(await b.content(image), isNull);
+      expect(b.files, isEmpty);
+      cloud
+        ..beforeDownload = null
+        ..tellsMd5 = {};
+      good.bytes = bytes;
       expect(await b.content(image), isNotNull);
     });
   });
