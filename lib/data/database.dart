@@ -8,64 +8,96 @@ import 'package:path_provider/path_provider.dart';
 part 'database.g.dart';
 
 /// The local database. Notes always live on the phone first; the cloud holds a copy when sync is on.
-///
-/// - A note has a UUID and a last-modified stamp; deleting marks it (a tombstone) so a later
-///   sync can't bring it back from another phone.
-/// - The file is files/db/note.sqlite. Android auto-backup only backs up that folder
-///   (android/app/src/main/res/xml/); images are too big for its 25 MB cap.
+/// The file is files/db/notes.sqlite. Android auto-backup only backs up that folder
+/// (android/app/src/main/res/xml/); pictures are too big for its 25 MB cap.
 
-/// One note. At most one live (not deleted) note per day: a partial unique index enforces it.
+/// One note. What can change is in two parts, each with a version name (`rev`) of its own: the content
+/// (title and body), and everything else (notebook, star, tags, reminder, trash, deleted). Starring a
+/// note on one phone and rewriting it on another therefore don't collide.
+///
+/// `cloud…Rev` is the version the cloud had when the two last agreed: this phone has a change to
+/// send when it differs from the phone's own, the cloud has news when it differs from the cloud's.
 @DataClassName('NoteRow')
+@TableIndex(name: 'notes_updated', columns: {#updatedAt})
 class Notes extends Table {
   TextColumn get id => text()();
-
-  /// The day it belongs to, 2026-11-10 (Taiwan calendar day).
-  TextColumn get day => text()();
+  TextColumn get notebookId => text()();
   TextColumn get title => text()();
 
-  /// The body as a Quill Delta (JSON). Images and videos are embeds that name a file in
-  /// files/images/ or files/videos/.
+  /// The body as a Quill Delta (JSON). Files are embeds that name them (domain/note.dart).
   TextColumn get body => text()();
 
-  /// The body's plain text, kept for search so search never parses JSON.
+  /// Worked out whenever the body is written (Store), so that lists, search and clean-ups never
+  /// parse a body: its plain text, the files it uses (MediaFile.encode), and whether it holds
+  /// something this version can't read.
   TextColumn get bodyPlain => text()();
+  TextColumn get media => text().withDefault(const Constant('[]'))();
+  BoolColumn get unknown => boolean().withDefault(const Constant(false))();
 
-  /// Mood.code, or null when none is chosen.
-  TextColumn get mood => text().nullable()();
   IntColumn get createdAt => integer()();
-  IntColumn get updatedAt => integer()();
-  BoolColumn get deleted => boolean().withDefault(const Constant(false))();
 
-  /// Changed since the last upload.
-  BoolColumn get dirty => boolean().withDefault(const Constant(true))();
+  /// When the content last changed; shown to the user.
+  IntColumn get updatedAt => integer()();
+  TextColumn get contentRev => text()();
+  TextColumn get cloudContentRev => text().nullable()();
+
+  BoolColumn get starred => boolean().withDefault(const Constant(false))();
+
+  /// A JSON list of the tags' names.
+  TextColumn get tags => text().withDefault(const Constant('[]'))();
+  IntColumn get remindAt => integer().nullable()();
+
+  /// When it was put in the trash.
+  IntColumn get trashedAt => integer().nullable()();
+
+  /// Deleted for good. The row stays, emptied, so that another phone can't bring the note back.
+  BoolColumn get deleted => boolean().withDefault(const Constant(false))();
+  IntColumn get metaAt => integer()();
+  TextColumn get metaRev => text()();
+  TextColumn get cloudMetaRev => text().nullable()();
 
   @override
   Set<Column> get primaryKey => {id};
 }
 
-/// Unsaved writing, kept every few seconds so a killed app loses nothing.
-/// Never synced, never shown on the calendar.
+@DataClassName('NotebookRow')
+class Notebooks extends Table {
+  TextColumn get id => text()();
+  TextColumn get name => text()();
+  BoolColumn get starred => boolean().withDefault(const Constant(false))();
+  BoolColumn get deleted => boolean().withDefault(const Constant(false))();
+  IntColumn get createdAt => integer()();
+  IntColumn get changedAt => integer()();
+  TextColumn get rev => text()();
+  TextColumn get cloudRev => text().nullable()();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+/// Unsaved writing, kept every few seconds so a killed app loses nothing. Never synced, never listed.
 @DataClassName('DraftRow')
 class Drafts extends Table {
-  /// 'new:2026-11-10' for a new note, 'edit:' + the note id for editing an existing one.
+  /// 'new:' + a random id for a new note, 'edit:' + the note id for editing an existing one.
   TextColumn get key => text()();
   TextColumn get noteId => text().nullable()();
-  TextColumn get day => text()();
+  TextColumn get notebookId => text()();
   TextColumn get title => text()();
   TextColumn get body => text()();
 
-  /// Mood.code, or null when none is chosen.
-  TextColumn get mood => text().nullable()();
+  /// The files the body uses, as in [Notes.media].
+  TextColumn get media => text().withDefault(const Constant('[]'))();
+
+  /// The version that was being edited (NoteInput.baseRev).
+  TextColumn get baseRev => text().nullable()();
   IntColumn get updatedAt => integer()();
 
   @override
   Set<Column> get primaryKey => {key};
 }
 
-/// Where each note image or video is: the file on the phone (`files/images/<id>.jpg`,
-/// `files/videos/<id>.mp4`), a copy in the user's Drive folder (「全知筆記/圖片」, 「全知筆記/影片」), or
-/// both. With 「圖片與影片存到雲端」 on, the phone's copy is deleted once the cloud copy's MD5 matches;
-/// showing it later downloads it to the cache.
+/// Where each file of a note is: on the phone (`files/<folder>/<id>.<ext>`), in the user's Drive
+/// (「全知筆記/圖片」 and so on), or both.
 @DataClassName('MediaRow')
 class Media extends Table {
   @override
@@ -73,13 +105,11 @@ class Media extends Table {
 
   TextColumn get id => text()();
 
-  /// 'image' or 'video' (MediaKind.code).
-  TextColumn get kind => text().withDefault(const Constant('image'))();
+  /// MediaKind.code.
+  TextColumn get kind => text()();
+  TextColumn get ext => text()();
   BoolColumn get hasLocal => boolean().withDefault(const Constant(true))();
   TextColumn get cloudFileId => text().nullable()();
-
-  /// What the cloud reported when the file went up, null when it reported nothing. ★ Nothing is decided
-  /// by it: the cloud is asked again before a phone's copy is deleted (SyncEngine._cloudCopy).
   TextColumn get cloudMd5 => text().nullable()();
   IntColumn get createdAt => integer()();
 
@@ -96,56 +126,19 @@ class Settings extends Table {
   Set<Column> get primaryKey => {key};
 }
 
-@DriftDatabase(tables: [Notes, Drafts, Settings, Media])
+@DriftDatabase(tables: [Notes, Notebooks, Drafts, Media, Settings])
 class AppDb extends _$AppDb {
   AppDb(super.e);
 
   factory AppDb.open() => AppDb(driftDatabase(
-        name: 'note',
+        name: 'notes',
         native: DriftNativeOptions(databasePath: () async {
           final dir = Directory(p.join((await getApplicationSupportDirectory()).path, 'db'));
           await dir.create(recursive: true);
-          return p.join(dir.path, 'note.sqlite');
+          return p.join(dir.path, 'notes.sqlite');
         }),
       ));
 
   @override
-  int get schemaVersion => 5;
-
-  @override
-  MigrationStrategy get migration => MigrationStrategy(
-        onCreate: (m) async {
-          await m.createAll();
-          // One live note per day. Deleted ones stay as tombstones and don't count.
-          await customStatement('CREATE UNIQUE INDEX notes_one_per_day ON notes (day) WHERE deleted = 0');
-        },
-        onUpgrade: (m, from, to) async {
-          if (from < 2) {
-            // Version 2 (cloud) added the table of image files. Existing image files get rows on
-            // first use (Store.recordLocalFiles), so nothing written by version 1 is lost.
-            await m.createTable(media);
-          } else if (from < 3) {
-            // Version 3 (videos): the table of image files also holds videos, so it is renamed
-            // from `images` and gets a kind; every existing row is an image.
-            await m.renameTable(media, 'images');
-            await m.addColumn(media, media.kind);
-          }
-          if (from < 3) {
-            // The cloud switch covers videos too; its setting follows the new name.
-            await customStatement("UPDATE settings SET key = 'sync_media' WHERE key = 'sync_images'");
-          }
-          if (from < 4) {
-            // Version 4 (moods): existing notes and drafts have none.
-            await m.addColumn(notes, notes.mood);
-            await m.addColumn(drafts, drafts.mood);
-          }
-          if (from < 5) {
-            // Version 5 changes no table. An older app may have downloaded a note that has a mood
-            // and stored it without one, as up to date as the cloud copy; app 2.0.0 shipped schema 4
-            // without this. The next sync downloads every such note once more (SyncKeys.refetchNotes).
-            await customStatement(
-                "INSERT INTO settings (key, value) VALUES ('sync_refetch_notes', '1') ON CONFLICT (key) DO NOTHING");
-          }
-        },
-      );
+  int get schemaVersion => 1;
 }

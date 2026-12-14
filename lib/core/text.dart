@@ -15,6 +15,9 @@ abstract final class TextRules {
   /// Characters the way a person counts them: an emoji (even a combined one) is one.
   static int length(String text) => text.characters.length;
 
+  /// The first [n] of them.
+  static String take(String text, int n) => text.characters.take(n).string;
+
   /// Line breaks and other invisible control characters (only these are blocked).
   static final _control = RegExp(r'[\u0000-\u001F\u007F-\u009F\u2028\u2029]');
 

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:drift/drift.dart';
@@ -9,15 +10,20 @@ import '../core/text.dart';
 import '../core/text.dart' as text_rules show newId;
 import '../core/time.dart';
 import '../domain/note.dart';
-import '../domain/mood.dart';
-import '../domain/search.dart';
+import '../domain/note_filter.dart';
 import 'database.dart';
+
+part 'store_media.dart';
 
 /// Setting keys.
 abstract final class Keys {
   static const userName = 'user_name';
-  static const weekStart = 'week_start'; // 'monday' (default) | 'sunday'
   static const theme = 'theme'; // 'system' (default) | 'light' | 'dark'
+  static const sort = 'note_sort'; // NoteSort.code
+
+  /// The notebook new notes go to, and when that was chosen (ms).
+  static const defaultNotebook = 'default_notebook';
+  static const defaultNotebookAt = 'default_notebook_at';
 }
 
 /// A user-facing reason a save was refused.
@@ -30,28 +36,24 @@ class InputProblem implements Exception {
   String toString() => message;
 }
 
-/// All reads and writes of local data go through here.
+/// All reads and writes of local data go through here. The files of notes are in store_media.dart.
 class Store {
-  Store(this.db, {required this.imagesDir, Directory? videosDir, Directory? cacheDir, Directory? videoCacheDir})
-      : videosDir = videosDir ?? Directory('${imagesDir.path}_videos'),
-        cacheDir = cacheDir ?? Directory('${imagesDir.path}_cache'),
-        videoCacheDir = videoCacheDir ?? Directory('${(videosDir ?? Directory('${imagesDir.path}_videos')).path}_cache');
+  Store(this.db, {required this.filesDir, Directory? cacheDir})
+      : cacheDir = cacheDir ?? Directory('${filesDir.path}_cache');
 
   final AppDb db;
 
-  /// files/images/: one JPEG per image id.
-  final Directory imagesDir;
+  /// Holds one folder per MediaKind with the phone's own files.
+  final Directory filesDir;
 
-  /// files/videos/: one MP4 per video id.
-  final Directory videosDir;
-
-  /// cache/images/: cloud-only images downloaded for display.
+  /// The same folders for files that are in the cloud and stay on the phone for a while.
   final Directory cacheDir;
 
-  /// cache/videos/: cloud-only videos downloaded for playing.
-  final Directory videoCacheDir;
-
   static String newId() => text_rules.newId();
+
+  /// Every phone starts with this notebook, under the same id, so that two phones don't each bring one.
+  static const firstNotebook = 'default';
+  static const firstNotebookName = '我的記事本';
 
   // ── Settings ───────────────────────────────────────────────
 
@@ -71,138 +73,447 @@ class Store {
   Future<Map<String, String>> allSettings() async =>
       {for (final r in await db.select(db.settings).get()) r.key: r.value};
 
-  // ── Notes ────────────────────────────────────────────────
+  // ── Notebooks ──────────────────────────────────────────────
 
-  Note _note(NoteRow r) => Note(
+  SimpleSelectStatement<$NotebooksTable, NotebookRow> _liveNotebooks() =>
+      db.select(db.notebooks)..where((t) => t.deleted.equals(false));
+
+  /// Where new notes go, and where notes belong whose own notebook is gone: the chosen notebook, or the
+  /// first one, or the oldest. Makes the first one when there is none.
+  Future<String> defaultNotebook() => db.transaction(() async {
+        final live = {for (final r in await _liveNotebooks().get()) r.id: r};
+        final chosen = await getSetting(Keys.defaultNotebook);
+        if (chosen != null && live.containsKey(chosen)) return chosen;
+        if (live.containsKey(firstNotebook)) return firstNotebook;
+        if (live.isNotEmpty) {
+          return live.values.reduce((a, b) => a.createdAt <= b.createdAt ? a : b).id;
+        }
+        // changedAt 0 and no version name of its own: it gives way to whatever the cloud or an import has
+        // under this id, and isn't sent anywhere until the user changes it.
+        await db.into(db.notebooks).insertOnConflictUpdate(NotebooksCompanion.insert(
+            id: firstNotebook,
+            name: firstNotebookName,
+            createdAt: 0,
+            changedAt: 0,
+            rev: '',
+            cloudRev: const Value(''),
+            deleted: const Value(false)));
+        return firstNotebook;
+      });
+
+  Stream<List<Notebook>> watchNotebooks() async* {
+    await defaultNotebook();
+    yield* db
+        .customSelect(
+          'SELECT b.id, b.name, b.starred, b.created_at, '
+          '(SELECT value FROM settings WHERE key = ?) AS chosen, '
+          '(SELECT COUNT(*) FROM notes n WHERE n.deleted = 0 AND n.trashed_at IS NULL AND n.notebook_id = b.id) AS held, '
+          '(SELECT COUNT(*) FROM notes n WHERE n.deleted = 0 AND n.trashed_at IS NULL AND n.notebook_id NOT IN '
+          '(SELECT id FROM notebooks WHERE deleted = 0)) AS stray '
+          'FROM notebooks b WHERE b.deleted = 0 ORDER BY b.created_at, b.id',
+          variables: [Variable.withString(Keys.defaultNotebook)],
+          readsFrom: {db.notebooks, db.notes, db.settings},
+        )
+        .watch()
+        .map((rows) {
+      final ids = [for (final r in rows) r.read<String>('id')];
+      final chosen = rows.isEmpty ? null : rows.first.readNullable<String>('chosen');
+      final def = ids.contains(chosen) ? chosen : (ids.contains(firstNotebook) ? firstNotebook : ids.firstOrNull);
+      return [
+        for (final r in rows)
+          Notebook(
+            id: r.read<String>('id'),
+            name: r.read<String>('name'),
+            starred: r.read<bool>('starred'),
+            isDefault: r.read<String>('id') == def,
+            notes: r.read<int>('held') + (r.read<String>('id') == def ? r.read<int>('stray') : 0),
+          ),
+      ];
+    });
+  }
+
+  Future<String> _notebookName(String name, {String? except}) async {
+    final clean = TextRules.clean(name);
+    if (clean.isEmpty) throw const InputProblem('請輸入記事本名稱');
+    if (TextRules.length(clean) > Limits.notebookNameMaxChars) {
+      throw const InputProblem('記事本名稱最多 ${Limits.notebookNameMaxChars} 個字');
+    }
+    final same = await (_liveNotebooks()..where((t) => t.name.equals(clean) & t.id.equals(except ?? '').not())).get();
+    if (same.isNotEmpty) throw const InputProblem('已經有同名的記事本');
+    return clean;
+  }
+
+  Future<String> createNotebook(String name) => db.transaction(() async {
+        // Before any other: it is there on every phone.
+        await defaultNotebook();
+        final clean = await _notebookName(name);
+        final id = newId(), now = TimeRules.nowMs();
+        await db
+            .into(db.notebooks)
+            .insert(NotebooksCompanion.insert(id: id, name: clean, createdAt: now, changedAt: now, rev: newId()));
+        return id;
+      });
+
+  Future<void> _changeNotebook(String id, NotebooksCompanion change) => (db.update(db.notebooks)
+        ..where((t) => t.id.equals(id)))
+      .write(change.copyWith(changedAt: Value(TimeRules.nowMs()), rev: Value(newId())));
+
+  Future<void> renameNotebook(String id, String name) => db.transaction(
+      () async => _changeNotebook(id, NotebooksCompanion(name: Value(await _notebookName(name, except: id)))));
+
+  Future<void> starNotebook(String id, bool starred) =>
+      _changeNotebook(id, NotebooksCompanion(starred: Value(starred)));
+
+  Future<void> setDefaultNotebook(String id) => db.transaction(() async {
+        // The notes that only show up in the current default stay with it.
+        await adoptStrayNotes();
+        await setSetting(Keys.defaultNotebook, id);
+        await setSetting(Keys.defaultNotebookAt, '${TimeRules.nowMs()}');
+      });
+
+  /// Deletes a notebook; its notes, those in the trash too, go to the default one, which itself can't
+  /// be deleted.
+  Future<void> deleteNotebook(String id) => db.transaction(() async {
+        final def = await defaultNotebook();
+        if (id == def) throw const InputProblem('預設記事本不能刪除');
+        await _changeNotebook(id, const NotebooksCompanion(deleted: Value(true), starred: Value(false)));
+        await adoptStrayNotes();
+      });
+
+  /// Moves the notes of deleted notebooks to the default one: another phone can delete a notebook while
+  /// this one adds notes to it. A notebook this phone merely doesn't know yet is left alone; its notes
+  /// show in the default one meanwhile ([watchNotes]).
+  Future<void> adoptStrayNotes() => db.transaction(() async {
+        final def = await defaultNotebook();
+        final gone = [for (final r in await (db.select(db.notebooks)..where((t) => t.deleted)).get()) r.id];
+        final ids = [
+          for (final r in await (db.selectOnly(db.notes)
+                ..addColumns([db.notes.id])
+                ..where(db.notes.deleted.equals(false) & db.notes.notebookId.isIn(gone)))
+              .get())
+            r.read(db.notes.id)!,
+        ];
+        if (ids.isNotEmpty) await changeNotes(ids, NotesCompanion(notebookId: Value(def)));
+      });
+
+  // ── Notes: reading ─────────────────────────────────────────
+
+  static List<String> decodeTags(String json) => (jsonDecode(json) as List).cast<String>();
+
+  static Note toNote(NoteRow r) => Note(
         id: r.id,
-        day: Day.parse(r.day),
+        notebookId: r.notebookId,
         title: r.title,
         body: r.body,
-        bodyPlain: r.bodyPlain,
-        mood: Mood.tryParse(r.mood),
         createdAt: r.createdAt,
         updatedAt: r.updatedAt,
+        contentRev: r.contentRev,
+        starred: r.starred,
+        tags: decodeTags(r.tags),
+        remindAt: r.remindAt,
+        trashedAt: r.trashedAt,
       );
 
-  SimpleSelectStatement<$NotesTable, NoteRow> _alive() =>
-      db.select(db.notes)..where((t) => t.deleted.equals(false));
-
-  /// Live notes whose day starts with [prefix] ('2026-', '2026-11-', '2026-11-10'), oldest first.
-  Stream<List<Note>> watchPrefix(String prefix) => (_alive()
-        ..where((t) => t.day.like('$prefix%'))
-        ..orderBy([(t) => OrderingTerm.asc(t.day)]))
-      .watch()
-      .map((rows) => rows.map(_note).toList());
-
-  Stream<List<Note>> watchMonth(int year, int month) => watchPrefix(DayFilter(year: year, month: month).prefix);
-
-  Stream<List<Note>> watchAll() =>
-      (_alive()..orderBy([(t) => OrderingTerm.asc(t.day)])).watch().map((rows) => rows.map(_note).toList());
+  SimpleSelectStatement<$NotesTable, NoteRow> _one(String id) =>
+      db.select(db.notes)..where((t) => t.id.equals(id) & t.deleted.equals(false));
 
   Future<Note?> byId(String id) async {
-    final r = await (_alive()..where((t) => t.id.equals(id))).getSingleOrNull();
-    return r == null ? null : _note(r);
+    final r = await _one(id).getSingleOrNull();
+    return r == null ? null : toNote(r);
   }
 
-  Future<Note?> noteOn(Day day) async {
-    final r = await (_alive()..where((t) => t.day.equals(day.toString()))).getSingleOrNull();
-    return r == null ? null : _note(r);
+  /// The note as it changes; null once it is deleted for good.
+  Stream<Note?> watchNote(String id) => _one(id).watchSingleOrNull().map((r) => r == null ? null : toNote(r));
+
+  static const _snippetChars = 160;
+
+  /// Whether a note uses a file of a kind, the covers of animations and videos not counted.
+  static String _has(MediaKind kind) =>
+      "EXISTS (SELECT 1 FROM json_each(n.media) WHERE json_extract(value, '\$.k') = '${kind.code}' "
+      "AND json_extract(value, '\$.c') IS NULL)";
+
+  /// The notes that pass [filter], newest first (or by creation; by title is the caller's to order,
+  /// SQLite doesn't know Chinese).
+  Stream<List<NoteSummary>> watchNotes(NoteFilter filter, {NoteSort sort = NoteSort.updated}) {
+    final where = <String>['n.deleted = 0', filter.trashed ? 'n.trashed_at IS NOT NULL' : 'n.trashed_at IS NULL'];
+    final args = <Variable>[];
+    void and(String sql, [List<Variable> values = const []]) {
+      where.add(sql);
+      args.addAll(values);
+    }
+
+    final q = filter.query;
+    if (q.isNotEmpty) {
+      // LIKE ignores case for English letters.
+      final like = Variable.withString('%${q.replaceAllMapped(RegExp(r'[\\%_]'), (m) => '\\${m[0]}')}%');
+      const title = r"n.title LIKE ? ESCAPE '\'", body = r"n.body_plain LIKE ? ESCAPE '\'";
+      switch (filter.scope) {
+        case SearchScope.title:
+          and(title, [like]);
+        case SearchScope.body:
+          and(body, [like]);
+        case SearchScope.all:
+          and('($title OR $body)', [like, like]);
+      }
+    }
+    if (filter.notebookId case final id?) {
+      // The default notebook also shows the notes whose own notebook isn't there.
+      and(
+          '(n.notebook_id = ? OR (? = ($_defaultSql) AND n.notebook_id NOT IN (SELECT id FROM notebooks WHERE deleted = 0)))',
+          [Variable.withString(id), Variable.withString(id)]);
+    }
+    if (filter.tag case final tag?) {
+      and('EXISTS (SELECT 1 FROM json_each(n.tags) WHERE value = ?)', [Variable.withString(tag)]);
+    }
+    for (final (column, range) in [('created_at', filter.created), ('updated_at', filter.updated)]) {
+      if (range?.startMs case final from?) and('n.$column >= ?', [Variable.withInt(from)]);
+      if (range?.endMs case final to?) and('n.$column < ?', [Variable.withInt(to)]);
+    }
+    if (filter.starred) and('n.starred = 1');
+    if (filter.hasReminder) and('n.remind_at IS NOT NULL');
+    if (filter.media.isNotEmpty) and('(${filter.media.map(_has).join(' OR ')})');
+    final order = filter.trashed
+        ? 'n.trashed_at DESC'
+        : sort == NoteSort.created
+            ? 'n.created_at DESC'
+            : 'n.updated_at DESC';
+    return db
+        .customSelect(
+          'SELECT n.id, n.notebook_id, n.title, substr(n.body_plain, 1, $_snippetChars) AS snippet, n.created_at, '
+          'n.updated_at, n.starred, n.remind_at IS NOT NULL AS reminds, n.trashed_at, '
+          '${_has(MediaKind.image)} AS image, ${_has(MediaKind.animation)} AS animation, ${_has(MediaKind.video)} AS video '
+          'FROM notes n WHERE ${where.join(' AND ')} ORDER BY $order, n.id',
+          variables: args,
+          readsFrom: {db.notes, db.notebooks, db.settings},
+        )
+        .watch()
+        .map((rows) => [
+              for (final r in rows)
+                NoteSummary(
+                  id: r.read<String>('id'),
+                  notebookId: r.read<String>('notebook_id'),
+                  title: r.read<String>('title'),
+                  snippet: r.read<String>('snippet'),
+                  createdAt: r.read<int>('created_at'),
+                  updatedAt: r.read<int>('updated_at'),
+                  starred: r.read<bool>('starred'),
+                  hasReminder: r.read<bool>('reminds'),
+                  trashedAt: r.readNullable<int>('trashed_at'),
+                  hasImage: r.read<bool>('image'),
+                  hasAnimation: r.read<bool>('animation'),
+                  hasVideo: r.read<bool>('video'),
+                ),
+            ]);
   }
 
-  /// Saves a new or edited note and drops its draft. Throws [InputProblem] when the title is
-  /// missing or too long, or another note already has that day.
+  /// [defaultNotebook] as a query.
+  static const _defaultSql = "SELECT b.id FROM notebooks b WHERE b.deleted = 0 ORDER BY "
+      "b.id = (SELECT value FROM settings WHERE key = '${Keys.defaultNotebook}') DESC, "
+      "b.id = '$firstNotebook' DESC, b.created_at, b.id LIMIT 1";
+
+  // ── Notes: writing ─────────────────────────────────────────
+
+  /// The columns that follow from a body. The only place they are worked out.
+  static NotesCompanion bodyColumns(String body) => NotesCompanion(
+        body: Value(body),
+        bodyPlain: Value(NoteBody.plainText(body)),
+        media: Value(MediaFile.encode(NoteBody.media(body))),
+        unknown: Value(NoteBody.hasUnknown(body)),
+      );
+
+  /// Saves a new or edited note and drops its draft. Throws [InputProblem] when there is nothing in it
+  /// or the title is too long.
+  ///
+  /// When the note was changed elsewhere since the edit began (a sync brought another phone's version),
+  /// that version is kept as a copy. When it was deleted or put in the trash meanwhile, it is back.
   Future<Note> save(NoteInput input, {String? draftKey}) async {
     final title = TextRules.clean(input.title);
-    if (title.isEmpty) throw const InputProblem('請輸入標題');
     if (TextRules.length(title) > Limits.titleMaxChars) {
       throw const InputProblem('標題最多 ${Limits.titleMaxChars} 個字');
     }
+    if (title.isEmpty && !NoteBody.hasContent(input.body)) throw const InputProblem('標題和內文都是空的，沒有東西可以儲存');
     final now = TimeRules.nowMs();
     final id = input.id ?? newId();
-    await db.transaction(() async {
-      final other = await noteOn(input.day);
-      if (other != null && other.id != id) throw const InputProblem('這天已經有筆記了');
-      final plain = NoteBody.plainText(input.body);
-      if (input.id == null) {
-        await db.into(db.notes).insert(NotesCompanion.insert(
-              id: id,
-              day: input.day.toString(),
-              title: title,
-              body: input.body,
-              bodyPlain: plain,
-              mood: Value(input.mood?.code),
-              createdAt: now,
-              updatedAt: now,
+    final note = await db.transaction(() async {
+      final had = await (db.select(db.notes)..where((t) => t.id.equals(id))).getSingleOrNull();
+      if (had == null) {
+        await defaultNotebook();
+        await db.into(db.notes).insert(bodyColumns(input.body).copyWith(
+              id: Value(id),
+              notebookId: Value(input.notebookId),
+              title: Value(title),
+              createdAt: Value(now),
+              updatedAt: Value(now),
+              contentRev: Value(newId()),
+              metaAt: Value(now),
+              metaRev: Value(newId()),
             ));
       } else {
-        final n = await (db.update(db.notes)..where((t) => t.id.equals(id) & t.deleted.equals(false))).write(
-          NotesCompanion(
-            day: Value(input.day.toString()),
-            title: Value(title),
-            body: Value(input.body),
-            bodyPlain: Value(plain),
-            mood: Value(input.mood?.code),
-            updatedAt: Value(now),
-            dirty: const Value(true),
-          ),
-        );
-        if (n == 0) throw const InputProblem('這篇筆記已經被刪除了');
+        final same = had.title == title && had.body == input.body && !had.deleted;
+        if (!same) {
+          final elsewhere = input.baseRev != null && had.contentRev != input.baseRev && !had.deleted;
+          if (elsewhere) await addConflictCopy(had);
+          await (db.update(db.notes)..where((t) => t.id.equals(id))).write(bodyColumns(input.body)
+              .copyWith(title: Value(title), updatedAt: Value(now), contentRev: Value(newId())));
+        }
+        if (had.deleted || had.trashedAt != null) {
+          await changeNotes([id], const NotesCompanion(trashedAt: Value(null)), revive: true);
+        }
       }
       if (draftKey != null) await deleteDraft(draftKey);
+      return toNote(await (db.select(db.notes)..where((t) => t.id.equals(id))).getSingle());
     });
-    await _tidyUp();
-    return (await (db.select(db.notes)..where((t) => t.id.equals(id))).map(_note).getSingle());
+    await tidyUp();
+    return note;
   }
 
-  /// Deletes a note: marks it deleted (kept as a tombstone for sync) and removes its images and videos.
-  Future<void> delete(String id) async {
-    await tombstone(id);
-    await _tidyUp();
+  static const conflictSuffix = '（衝突副本）';
+
+  /// Keeps the content of [of] as a note of its own, next to the one that wins.
+  Future<String> addConflictCopy(NoteRow of) async {
+    final id = newId(), now = TimeRules.nowMs();
+    const room = Limits.titleMaxChars - conflictSuffix.length;
+    final base = of.title.isEmpty ? NoteBody.plainText(of.body).split('\n').first.trim() : of.title;
+    await db.into(db.notes).insert(bodyColumns(of.body).copyWith(
+          id: Value(id),
+          notebookId: Value(of.notebookId),
+          title: Value('${TextRules.take(base, room)}$conflictSuffix'),
+          tags: Value(of.tags),
+          createdAt: Value(of.createdAt),
+          updatedAt: Value(of.updatedAt),
+          contentRev: Value(newId()),
+          metaAt: Value(now),
+          metaRev: Value(newId()),
+        ));
+    AppLog.info('store.conflict_copy');
+    return id;
   }
 
-  /// Once a note is saved or deleted: the images and videos it no longer uses.
-  ///
-  /// ★ Never fails. The note is stored by now, and an error here would say that it isn't (saving it
-  ///   again would then find its day taken).
-  Future<void> _tidyUp() async {
-    try {
-      await cleanupMedia();
-    } catch (e) {
-      AppLog.warn('store.tidy_up_failed', {'type': e.runtimeType.toString()});
-    }
+  /// Changes what isn't content: notebook, star, tags, reminder, trash. Doesn't count as an edit.
+  /// Notes deleted for good stay deleted unless [revive].
+  Future<void> changeNotes(Iterable<String> ids, NotesCompanion change, {bool revive = false}) =>
+      db.transaction(() async {
+        for (final id in ids) {
+          await (db.update(db.notes)
+                ..where((t) => t.id.equals(id) & (revive ? const Constant(true) : t.deleted.equals(false))))
+              .write(change.copyWith(
+            deleted: const Value(false),
+            metaAt: Value(TimeRules.nowMs()),
+            metaRev: Value(newId()),
+          ));
+        }
+      });
+
+  Future<void> starNote(String id, bool starred) => changeNotes([id], NotesCompanion(starred: Value(starred)));
+
+  Future<void> moveNotes(Iterable<String> ids, String notebookId) =>
+      changeNotes(ids, NotesCompanion(notebookId: Value(notebookId)));
+
+  Future<void> setReminder(String id, int? at) => changeNotes([id], NotesCompanion(remindAt: Value(at)));
+
+  Future<void> trashNotes(Iterable<String> ids) => db.transaction(() async {
+        await changeNotes(ids, NotesCompanion(trashedAt: Value(TimeRules.nowMs())));
+        for (final id in ids) {
+          await deleteDraft(editDraftKey(id));
+        }
+      });
+
+  Future<void> restoreNotes(Iterable<String> ids) =>
+      changeNotes(ids, const NotesCompanion(trashedAt: Value(null)));
+
+  /// Deletes notes for good. An emptied row stays (see [Notes.deleted]): it keeps nothing the user wrote.
+  Future<void> deleteForGood(Iterable<String> ids) async {
+    await db.transaction(() async {
+      await changeNotes(ids, emptied);
+      for (final id in ids) {
+        await (db.update(db.notes)..where((t) => t.id.equals(id))).write(const NotesCompanion(deleted: Value(true)));
+        await deleteDraft(editDraftKey(id));
+      }
+    });
+    await tidyUp();
   }
 
-  /// Marks a note deleted and drops its draft, nothing else (the caller cleans up images and videos).
-  Future<void> tombstone(String id) async {
-    await (db.update(db.notes)..where((t) => t.id.equals(id))).write(NotesCompanion(
-      deleted: const Value(true),
-      dirty: const Value(true),
-      updatedAt: Value(TimeRules.nowMs()),
-      // The tombstone syncs to Drive: it keeps only the id and day, never the title, text or mood
-      // (privacy policy: deleting a note deletes it from the user's Drive too).
-      title: const Value(''),
-      body: const Value(NoteBody.empty),
-      bodyPlain: const Value(''),
-      mood: const Value(null),
-    ));
-    await deleteDraft('edit:$id');
+  static final emptied = bodyColumns(NoteBody.empty).copyWith(
+    title: const Value(''),
+    tags: const Value('[]'),
+    starred: const Value(false),
+    remindAt: const Value(null),
+    trashedAt: const Value(null),
+  );
+
+  /// Deletes for good what has been in the trash for [Timing.trashKeep].
+  Future<void> emptyOldTrash() async {
+    final before = TimeRules.nowMs() - Timing.trashKeep.inMilliseconds;
+    final due = [
+      for (final r in await (db.selectOnly(db.notes)
+            ..addColumns([db.notes.id])
+            ..where(db.notes.deleted.equals(false) & db.notes.trashedAt.isSmallerThanValue(before)))
+          .get())
+        r.read(db.notes.id)!,
+    ];
+    if (due.isEmpty) return;
+    await deleteForGood(due);
+    AppLog.info('store.trash_emptied', {'n': due.length});
   }
+
+  // ── Tags ───────────────────────────────────────────────────
+
+  /// Every tag in use outside the trash with its number of notes, by name.
+  Stream<Map<String, int>> watchTags() => db
+      .customSelect(
+        'SELECT t.value AS tag, COUNT(*) AS held FROM notes n, json_each(n.tags) t '
+        'WHERE n.deleted = 0 AND n.trashed_at IS NULL GROUP BY t.value ORDER BY t.value',
+        readsFrom: {db.notes},
+      )
+      .watch()
+      .map((rows) => {for (final r in rows) r.read<String>('tag'): r.read<int>('held')});
+
+  static String cleanTag(String tag) {
+    final clean = TextRules.clean(tag);
+    if (clean.isEmpty) throw const InputProblem('請輸入標籤');
+    if (TextRules.length(clean) > Limits.tagMaxChars) throw const InputProblem('標籤最多 ${Limits.tagMaxChars} 個字');
+    return clean;
+  }
+
+  Future<void> setTags(String id, List<String> tags) async {
+    final clean = {for (final t in tags) cleanTag(t)}.toList();
+    if (clean.length > Limits.tagsPerNote) throw const InputProblem('一則筆記最多 ${Limits.tagsPerNote} 個標籤');
+    await changeNotes([id], NotesCompanion(tags: Value(jsonEncode(clean))));
+  }
+
+  /// Renames a tag on every note that has it, or takes it off with [to] null.
+  Future<void> replaceTag(String from, String? to) => db.transaction(() async {
+        final name = to == null ? null : cleanTag(to);
+        if (name == from) return;
+        for (final r in await (db.select(db.notes)..where((t) => t.deleted.equals(false))).get()) {
+          final tags = decodeTags(r.tags);
+          if (!tags.contains(from)) continue;
+          final next = {for (final t in tags) t == from ? name : t}.nonNulls.toList();
+          await changeNotes([r.id], NotesCompanion(tags: Value(jsonEncode(next))));
+        }
+      });
 
   // ── Drafts ─────────────────────────────────────────────────
 
-  static String newDraftKey(Day day) => 'new:$day';
+  static String newDraftKey() => 'new:${newId()}';
 
   static String editDraftKey(String noteId) => 'edit:$noteId';
 
   Future<void> saveDraft(
-          {required String key, String? noteId, required Day day, required String title, required String body, Mood? mood}) =>
+          {required String key,
+          String? noteId,
+          required String notebookId,
+          required String title,
+          required String body,
+          String? baseRev}) =>
       db.into(db.drafts).insertOnConflictUpdate(DraftsCompanion.insert(
             key: key,
             noteId: Value(noteId),
-            day: day.toString(),
+            notebookId: notebookId,
             title: title,
             body: body,
-            mood: Value(mood?.code),
+            media: Value(MediaFile.encode(NoteBody.media(body))),
+            baseRev: Value(baseRev),
             updatedAt: TimeRules.nowMs(),
           ));
 
@@ -212,360 +523,20 @@ class Store {
 
   Future<void> deleteDraft(String key) => (db.delete(db.drafts)..where((t) => t.key.equals(key))).go();
 
+  // ── Numbers ────────────────────────────────────────────────
+
   /// Counts for the feedback snapshot (numbers only, never titles or text).
   Future<Map<String, int>> counts() async {
-    final alive = await _alive().get();
-    final media = await mediaRows();
-    final images = media.where((r) => r.kind == MediaKind.image.code);
-    final videos = media.where((r) => r.kind == MediaKind.video.code);
-    return {
-      'notes': alive.length,
-      'notes_unsynced': alive.where((r) => r.dirty).length,
-      'images': images.length,
-      'images_cloud_only': images.where((r) => !r.hasLocal).length,
-      'videos': videos.length,
-      'videos_cloud_only': videos.where((r) => !r.hasLocal).length,
-      'drafts': (await db.select(db.drafts).get()).length,
-    };
-  }
-
-  // ── Sync (lib/services/sync_engine.dart) ──────────────────
-
-  /// Every note row, deleted ones (tombstones) included.
-  Future<List<NoteRow>> allNoteRows() => db.select(db.notes).get();
-
-  /// After an upload: clean, unless the note changed again meanwhile (then it uploads next time).
-  Future<void> markClean(String id, int uploadedUpdatedAt) =>
-      (db.update(db.notes)..where((t) => t.id.equals(id) & t.updatedAt.equals(uploadedUpdatedAt)))
-          .write(const NotesCompanion(dirty: Value(false)));
-
-  /// Marks every note as needing upload (sync turned on, or now syncing to a different account).
-  Future<void> markAllDirty() => db.update(db.notes).write(const NotesCompanion(dirty: Value(true)));
-
-  /// Applies a note that came from the cloud (newer than ours). Returns false when it was skipped
-  /// because another live note already has that day (two phones writing the same day isn't
-  /// handled yet; nothing is overwritten, the cloud copy stays as it is).
-  Future<bool> applyRemote(NoteRow remote) async {
-    return db.transaction(() async {
-      if (!remote.deleted) {
-        final other = await (_alive()..where((t) => t.day.equals(remote.day) & t.id.equals(remote.id).not()))
-            .getSingleOrNull();
-        if (other != null) return false;
-      }
-      // toCompanion(false): a row object leaves its null columns out of the update, so a mood taken
-      // away on the other phone would otherwise stay here.
-      await db.into(db.notes).insertOnConflictUpdate(remote.copyWith(dirty: false).toCompanion(false));
-      return true;
-    });
-  }
-
-  // ── Images and videos ──────────────────────────────────────
-
-  Directory _dir(MediaKind kind) => kind == MediaKind.video ? videosDir : imagesDir;
-
-  Directory _cacheDir(MediaKind kind) => kind == MediaKind.video ? videoCacheDir : cacheDir;
-
-  File mediaFile(String id, MediaKind kind) => File('${_dir(kind).path}/$id.${kind.ext}');
-
-  /// The download of a cloud-only file, see [dueCached] (Android may clear it too; it downloads again).
-  File cachedMediaFile(String id, MediaKind kind) => File('${_cacheDir(kind).path}/$id.${kind.ext}');
-
-  File imageFile(String id) => mediaFile(id, MediaKind.image);
-
-  File cachedImageFile(String id) => cachedMediaFile(id, MediaKind.image);
-
-  File videoFile(String id) => mediaFile(id, MediaKind.video);
-
-  File cachedVideoFile(String id) => cachedMediaFile(id, MediaKind.video);
-
-  Future<void> addMedia(String id, MediaKind kind) => db.into(db.media).insertOnConflictUpdate(
-      MediaCompanion.insert(id: id, kind: Value(kind.code), createdAt: TimeRules.nowMs(), hasLocal: const Value(true)));
-
-  Future<void> addImage(String id) => addMedia(id, MediaKind.image);
-
-  Future<void> addVideo(String id) => addMedia(id, MediaKind.video);
-
-  Future<MediaRow?> mediaRow(String id) => (db.select(db.media)..where((t) => t.id.equals(id))).getSingleOrNull();
-
-  Future<List<MediaRow>> mediaRows() => db.select(db.media).get();
-
-  /// Notes where a file is in the cloud. [md5] is what the cloud reported for its copy; null when it
-  /// reported none. false when the file has no row (any more).
-  Future<bool> setMediaCloud(String id, {required String fileId, required String? md5}) async =>
-      await (db.update(db.media)..where((t) => t.id.equals(id)))
-          .write(MediaCompanion(cloudFileId: Value(fileId), cloudMd5: Value(md5))) >
-      0;
-
-  Future<void> setMediaLocal(String id, bool hasLocal) =>
-      (db.update(db.media)..where((t) => t.id.equals(id))).write(MediaCompanion(hasLocal: Value(hasLocal)));
-
-  /// Forgets where files are in the cloud: every file's place, or only that of [id].
-  Future<void> forgetMediaCloud([String? id]) {
-    final rows = db.update(db.media);
-    if (id != null) rows.where((t) => t.id.equals(id));
-    return rows.write(const MediaCompanion(cloudFileId: Value(null), cloudMd5: Value(null)));
-  }
-
-  /// Notes that an image or video is nowhere: not on the phone, and looked for in the cloud in vain.
-  Future<void> markLost(String id, MediaKind kind) async {
-    await addMedia(id, kind);
-    await forgetMediaCloud(id);
-    await setMediaLocal(id, false);
-  }
-
-  Future<void> deleteMediaRow(String id) => (db.delete(db.media)..where((t) => t.id.equals(id))).go();
-
-  /// The bodies of the live notes and of the drafts.
-  ///
-  /// ★ Both as of the same moment. Saving a note moves its text out of the draft: read one after the
-  ///   other, a new note could be in neither, and its images would count as unused.
-  Future<({List<String> notes, List<String> drafts})> _bodies() => db.transaction(() async => (
-        notes: [for (final r in await _alive().get()) r.body],
-        drafts: [for (final d in await db.select(db.drafts).get()) d.body],
-      ));
-
-  /// Image and video ids used by live notes and by drafts.
-  Future<({Set<String> notes, Set<String> drafts})> usedMediaIds() async {
-    final bodies = await _bodies();
-    return (
-      notes: {for (final body in bodies.notes) ...NoteBody.mediaIds(body)},
-      drafts: {for (final body in bodies.drafts) ...NoteBody.mediaIds(body)},
-    );
-  }
-
-  /// Every image and video a live note or a draft uses.
-  Future<Map<String, MediaKind>> mediaInUse() async {
-    final bodies = await _bodies();
-    return {
-      for (final body in bodies.notes.followedBy(bodies.drafts)) ...{
-        for (final id in NoteBody.imageIds(body)) id: MediaKind.image,
-        for (final id in NoteBody.videoIds(body)) id: MediaKind.video,
-      },
-    };
-  }
-
-  /// Makes the table say what really is in files/images and files/videos: a file without a row gets
-  /// one (images written before the table existed, an import the app was closed during), and a row
-  /// that says "only in the cloud" although the file is here is corrected (the app was closed while
-  /// bringing it back). Otherwise the sync would never upload such a file, or never free it.
-  Future<void> recordLocalFiles() async {
-    final known = {for (final r in await mediaRows()) r.id: r};
-    for (final kind in MediaKind.values) {
-      for (final (id, _) in await _mediaIn(_dir(kind), kind)) {
-        final row = known[id];
-        if (row == null) {
-          await addMedia(id, kind);
-        } else if (!row.hasLocal) {
-          await setMediaLocal(id, true);
-        }
-      }
-    }
-  }
-
-  /// Deletes phone copies of images and videos no live note or draft uses. Files touched in the last
-  /// minute are kept: the editor may hold a just-added one that isn't in a draft yet. Rows of files
-  /// that also have a cloud copy stay: the sync deletes the cloud copy, then the row.
-  ///
-  /// Files in the cache folder that nothing uses go too, however new they are.
-  ///
-  /// ★ Not for a moment when a note may be open for editing (returning to the app, a sync pass, the end
-  ///   of an import): an image taken out of the text is in no draft any more, but undo can still bring
-  ///   it back. With [onlyOld] it is safe then too: it leaves everything that was added or looked at
-  ///   within [Timing.cacheKeep], as what an open note shows was.
-  Future<void> cleanupMedia({bool onlyOld = false}) async {
-    final cutoff = DateTime.now().subtract(onlyOld ? Timing.cacheKeep : const Duration(minutes: 1));
-    final abandoned = DateTime.now().subtract(Timing.partAbandoned);
-    // ★ The folders first, then what is in use: a file that came after this list isn't touched, and
-    //   whatever came before is in a note or a draft by the time they are read, or too new. Their
-    //   times are read now for the same reason: an imported one gets an old time once a note uses it
-    //   (markUnseen), and must not look unused and old because of it.
-    final files = <(MediaKind, File, DateTime)>[];
-    for (final kind in MediaKind.values) {
-      for (final file in await _filesIn(_dir(kind))) {
-        try {
-          files.add((kind, file, await file.lastModified()));
-        } on FileSystemException {
-          // Gone meanwhile: an import or a download under way gave its `.part` file the final name.
-        }
-      }
-    }
-    final cached = [
-      for (final kind in MediaKind.values)
-        for (final (id, file) in await _mediaIn(_cacheDir(kind), kind)) (id, kind, file),
-    ];
-    final keep = (await mediaInUse()).keys.toSet();
-    for (final (kind, file, modified) in files) {
-      try {
-        if (file.path.endsWith('.part')) {
-          // Left by a download back to the phone (SyncEngine._bringBack) or by shrinking a video
-          // (VideoService.add) that the app was closed during.
-          if (modified.isBefore(abandoned)) await file.delete();
-          continue;
-        }
-        final id = _idOf(file, kind);
-        if (id == null || keep.contains(id)) continue;
-        if (modified.isAfter(cutoff)) continue;
-        await file.delete();
-        // ★ Whether the cloud has it is asked in the statement itself: an upload may be writing that into
-        //   the row right now, and a row deleted after that would leave the cloud's copy there for good.
-        await (db.delete(db.media)..where((t) => t.id.equals(id) & t.cloudFileId.isNull())).go();
-        await setMediaLocal(id, false);
-      } on FileSystemException {
-        // Gone meanwhile.
-      }
-    }
-    for (final (id, kind, file) in cached) {
-      // The phone's own copy is always used first.
-      if (keep.contains(id) && !await mediaFile(id, kind).exists()) continue;
-      if (onlyOld && !await isDue(id, kind)) continue;
-      await deleteIfThere(file);
-    }
-  }
-
-  // ── Copies of images and videos that are in the cloud ──────
-  //
-  // What was just uploaded, and what was downloaded to be looked at, stays in the cache folder for a
-  // while. Android clears that folder when storage runs low, or when the app wasn't opened for months;
-  // that is no end to rely on, so the app ends these files itself. It goes by the files in the folder,
-  // not by the media table: a file another phone uploaded has no row here.
-
-  /// Notes that the phone's file of an image or video is being looked at now (its modified time is
-  /// when it was added or last looked at). false when it isn't there any more.
-  Future<bool> markSeen(File file) async {
-    try {
-      await file.setLastModified(DateTime.now());
-      return true;
-    } on FileSystemException {
-      return file.exists();
-    }
-  }
-
-  /// Notes that nobody has looked at the phone's own file: it came in with many others (an import, the
-  /// cloud switch turned off). Once the cloud has it, it doesn't stay for a while like one just added.
-  Future<void> markUnseen(String id, MediaKind kind) async {
-    try {
-      await mediaFile(id, kind).setLastModified(DateTime(2000));
-    } on FileSystemException {
-      // Gone, or it keeps its time: then it stays a while after all.
-    }
-  }
-
-  /// Gives up the phone's own file, which the cloud has: it becomes a cached one, or goes at once when
-  /// nobody has looked at it for [Timing.cacheKeep].
-  ///
-  /// A move, so no room is needed: a full phone is what the cloud switch is turned on for. Where the
-  /// cache folder is storage of its own and nothing can be moved there, the file just goes.
-  Future<void> giveUpOwn(String id, MediaKind kind) async {
-    final own = mediaFile(id, kind), cached = cachedMediaFile(id, kind);
-    try {
-      if (DateTime.now().difference(await own.lastModified()) <= Timing.cacheKeep) {
-        await cached.parent.create(recursive: true);
-        await own.rename(cached.path);
-      }
-    } on FileSystemException catch (e) {
-      AppLog.warn('store.not_kept_cached', {'type': e.runtimeType.toString()});
-    }
-    if (await own.exists()) await own.delete();
-    await setMediaLocal(id, false);
-  }
-
-  /// The cached images and videos nobody has looked at for [Timing.cacheKeep].
-  ///
-  /// ★ Being old is no reason to delete one that a note uses: it may be the last copy there is. The
-  ///   sync asks the cloud first (SyncEngine).
-  Future<List<(String id, MediaKind kind)>> dueCached() async {
-    final now = DateTime.now();
-    final due = <(String, MediaKind)>[];
-    for (final kind in MediaKind.values) {
-      for (final (id, file) in await _mediaIn(_cacheDir(kind), kind)) {
-        try {
-          final unseen = now.difference(await file.lastModified());
-          if (unseen > Timing.cacheKeep) due.add((id, kind));
-          // The phone's clock was ahead then: counts from now, or it would stay until that day.
-          if (unseen < const Duration(minutes: -1)) await file.setLastModified(now);
-        } on FileSystemException {
-          // Gone meanwhile.
-        }
-      }
-    }
-    return due;
-  }
-
-  /// Whether that (still) holds for one of them: somebody may have opened it since.
-  Future<bool> isDue(String id, MediaKind kind) async {
-    try {
-      return DateTime.now().difference(await cachedMediaFile(id, kind).lastModified()) > Timing.cacheKeep;
-    } on FileSystemException {
-      return false;
-    }
-  }
-
-  Future<void> dropCached(String id, MediaKind kind) => deleteIfThere(cachedMediaFile(id, kind));
-
-  /// Gives the phone a file of its own from the cached one. false when none is cached. With [move] the
-  /// cached one is gone afterwards, and no room is needed for a second one. Without, it stays until the
-  /// next clean-up ([cleanupMedia]).
-  Future<bool> takeFromCache(String id, MediaKind kind, {bool move = false}) async {
-    final cached = cachedMediaFile(id, kind), own = mediaFile(id, kind);
-    if (!await cached.exists()) return false;
-    await own.parent.create(recursive: true);
-    if (move) {
-      try {
-        await cached.rename(own.path);
-        await addMedia(id, kind);
-        return true;
-      } on FileSystemException {
-        // Android may count the cache folder as storage of its own, where nothing moves out of.
-      }
-    }
-    // Under a temporary name until it is whole, like every other file that comes in.
-    final part = File('${own.path}.${newId()}.part');
-    try {
-      await cached.copy(part.path);
-      await part.rename(own.path);
-    } on PathNotFoundException {
-      return false; // Android cleared the folder just now.
-    } finally {
-      await deleteIfThere(part);
-    }
-    await addMedia(id, kind);
-    if (move) await deleteIfThere(cached);
-    return true;
-  }
-
-  /// Deletes what downloads left in the cache folder that the app was closed during.
-  Future<void> dropAbandonedDownloads() async {
-    final abandoned = DateTime.now().subtract(Timing.partAbandoned);
-    for (final kind in MediaKind.values) {
-      for (final file in await _filesIn(_cacheDir(kind))) {
-        if (!file.path.endsWith('.part')) continue;
-        try {
-          if ((await file.lastModified()).isBefore(abandoned)) await file.delete();
-        } on FileSystemException {
-          // Gone meanwhile: a download got its final name, or Android cleared the folder.
-        }
-      }
-    }
-  }
-
-  /// The images or videos in [dir] with their ids. Not the `.part` files of work under way.
-  static Future<List<(String id, File file)>> _mediaIn(Directory dir, MediaKind kind) async => [
-        for (final file in await _filesIn(dir))
-          if (_idOf(file, kind) case final id?) (id, file),
-      ];
-
-  /// The id an image or video file is named after; null when it isn't one.
-  static String? _idOf(File file, MediaKind kind) {
-    final name = file.uri.pathSegments.last, suffix = '.${kind.ext}';
-    return name.endsWith(suffix) ? name.substring(0, name.length - suffix.length) : null;
-  }
-
-  /// The files in [dir]; none when it isn't there.
-  static Future<List<File>> _filesIn(Directory dir) async {
-    try {
-      return [await for (final e in dir.list(followLinks: false)) if (e is File) e];
-    } on FileSystemException {
-      return const [];
-    }
+    final r = await db.customSelect(
+      'SELECT (SELECT COUNT(*) FROM notes WHERE deleted = 0 AND trashed_at IS NULL) AS notes, '
+      '(SELECT COUNT(*) FROM notes WHERE deleted = 0 AND trashed_at IS NOT NULL) AS notes_in_trash, '
+      '(SELECT COUNT(*) FROM notes WHERE content_rev IS NOT cloud_content_rev OR meta_rev IS NOT cloud_meta_rev) '
+      'AS notes_unsynced, '
+      '(SELECT COUNT(*) FROM notebooks WHERE deleted = 0) AS notebooks, '
+      '(SELECT COUNT(*) FROM drafts) AS drafts, '
+      '(SELECT COUNT(*) FROM media) AS files, '
+      '(SELECT COUNT(*) FROM media WHERE has_local = 1 AND cloud_file_id IS NULL) AS files_not_uploaded',
+    ).getSingle();
+    return r.data.map((k, v) => MapEntry(k, v as int));
   }
 }

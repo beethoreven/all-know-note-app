@@ -1,337 +1,308 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:all_know_note/core/constants.dart';
 import 'package:all_know_note/core/time.dart';
 import 'package:all_know_note/data/database.dart';
 import 'package:all_know_note/data/store.dart';
 import 'package:all_know_note/domain/note.dart';
-import 'package:all_know_note/domain/mood.dart';
-import 'package:drift/drift.dart' show driftRuntimeOptions;
+import 'package:all_know_note/domain/note_filter.dart';
+import 'package:drift/drift.dart' show Value, driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-/// A phone where nothing can be moved out of the cache folder.
-base class _NothingMovesOut extends IOOverrides {
-  @override
-  File createFile(String path) {
-    final file = super.createFile(path);
-    return path.contains('_cache/') ? _CannotMove(file) : file;
-  }
-}
-
-class _CannotMove extends Fake implements File {
-  _CannotMove(this._file);
-
-  final File _file;
-
-  @override
-  Future<bool> exists() => _file.exists();
-
-  @override
-  Future<File> copy(String newPath) => _file.copy(newPath);
-
-  @override
-  Future<FileSystemEntity> delete({bool recursive = false}) => _file.delete(recursive: recursive);
-
-  @override
-  Future<File> rename(String newPath) async =>
-      throw FileSystemException('Cannot rename file', _file.path, const OSError('Cross-device link', 18));
-}
+String text(String t) => jsonEncode([{'insert': '$t\n'}]);
+String withImage(String id, {String t = ''}) => jsonEncode([
+      {'insert': t},
+      {'insert': {NoteBody.imageType: ImageRef(id, 10, 10).encode()}},
+      {'insert': '\n'},
+    ]);
 
 void main() {
   driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
+  late Directory dir;
   late Store store;
-  late Directory images;
+  var now = DateTime.utc(2026, 12, 14, 4);
 
   setUp(() {
-    images = Directory.systemTemp.createTempSync('akn_images_');
-    store = Store(AppDb(NativeDatabase.memory()), imagesDir: images);
+    now = DateTime.utc(2026, 12, 14, 4);
+    TimeRules.now = () => now;
+    dir = Directory.systemTemp.createTempSync('akn_store_');
+    store = Store(AppDb(NativeDatabase.memory()), filesDir: Directory('${dir.path}/files'));
   });
-
   tearDown(() async {
     await store.db.close();
-    images.deleteSync(recursive: true);
+    TimeRules.now = DateTime.now;
+    dir.deleteSync(recursive: true);
   });
 
-  const nov10 = Day(2026, 11, 10);
-  const nov11 = Day(2026, 11, 11);
+  Future<Note> add(String title, {String body = NoteBody.empty, String? notebook}) async {
+    now = now.add(const Duration(minutes: 1));
+    return store.save(NoteInput(notebookId: notebook ?? await store.defaultNotebook(), title: title, body: body));
+  }
 
-  NoteInput input(Day day, String title, {String? id, String body = NoteBody.empty}) =>
-      NoteInput(id: id, day: day, title: title, body: body);
+  Future<List<String>> list(NoteFilter f, [NoteSort sort = NoteSort.updated]) async =>
+      [for (final n in await store.watchNotes(f, sort: sort).first) n.heading];
 
-  test('saves a note and finds it by day', () async {
-    final d = await store.save(input(nov10, '  第一天  '));
-    expect(d.title, '第一天');
-    expect((await store.noteOn(nov10))!.id, d.id);
-  });
+  Future<NoteRow> row(String id) =>
+      (store.db.select(store.db.notes)..where((t) => t.id.equals(id))).getSingle();
 
-  test('one note per day', () async {
-    await store.save(input(nov10, 'A'));
-    expect(() => store.save(input(nov10, 'B')), throwsA(isA<InputProblem>()));
-  });
+  group('saving', () {
+    test('an empty title is fine, an empty note is not', () async {
+      expect((await add('', body: text('買牛奶'))).title, '');
+      await expectLater(add('  ', body: text('  ')), throwsA(isA<InputProblem>()));
+      expect((await add('', body: withImage('a'))).id, isNotEmpty);
+      await expectLater(add('字' * 101), throwsA(isA<InputProblem>()));
+    });
 
-  test('moving a note onto a day that has one is refused', () async {
-    await store.save(input(nov10, 'A'));
-    final b = await store.save(input(nov11, 'B'));
-    expect(() => store.save(input(nov10, 'B', id: b.id)), throwsA(isA<InputProblem>()));
-  });
+    test('only the title and body move the edit time and the content version', () async {
+      final n = await add('一');
+      now = now.add(const Duration(hours: 1));
+      await store.starNote(n.id, true);
+      await store.setTags(n.id, ['食譜']);
+      await store.setReminder(n.id, 5);
+      var after = (await store.byId(n.id))!;
+      expect((after.updatedAt, after.contentRev), (n.updatedAt, n.contentRev));
+      expect((after.starred, after.remindAt), (true, 5));
+      expect(after.tags, ['食譜']);
+      await store.save(NoteInput(id: n.id, notebookId: n.notebookId, title: '一', body: n.body, baseRev: n.contentRev));
+      expect((await store.byId(n.id))!.contentRev, n.contentRev, reason: 'nothing was changed');
+      await store.save(NoteInput(id: n.id, notebookId: n.notebookId, title: '二', body: n.body, baseRev: n.contentRev));
+      after = (await store.byId(n.id))!;
+      expect(after.updatedAt, greaterThan(n.updatedAt));
+      expect(after.contentRev, isNot(n.contentRev));
+      expect(after.starred, isTrue);
+    });
 
-  test('title is required and at most 20 characters', () async {
-    expect(() => store.save(input(nov10, '   ')), throwsA(isA<InputProblem>()));
-    expect(() => store.save(input(nov10, '一' * 21)), throwsA(isA<InputProblem>()));
-    await store.save(input(nov10, '一' * 20));
-  });
+    test('a version that came in while editing is kept as a copy', () async {
+      final n = await add('共用', body: text('原本'));
+      await store.save(NoteInput(id: n.id, notebookId: n.notebookId, title: '共用', body: text('別支手機'), baseRev: n.contentRev));
+      await store.save(NoteInput(id: n.id, notebookId: n.notebookId, title: '共用', body: text('這支手機'), baseRev: n.contentRev));
+      expect(NoteBody.plainText((await store.byId(n.id))!.body), '這支手機');
+      final all = await store.watchNotes(const NoteFilter()).first;
+      final copy = all.singleWhere((x) => x.id != n.id);
+      expect((copy.title, copy.snippet), ('共用（衝突副本）', '別支手機'));
+    });
 
-  test('deleting frees the day and leaves a tombstone', () async {
-    final a = await store.save(input(nov10, 'A'));
-    await store.delete(a.id);
-    expect(await store.noteOn(nov10), isNull);
-    await store.save(input(nov10, 'again'));
-    final rows = await store.db.select(store.db.notes).get();
-    expect(rows.where((r) => r.deleted), hasLength(1));
-  });
-
-  test('saving drops the draft', () async {
-    final key = Store.newDraftKey(nov10);
-    await store.saveDraft(key: key, day: nov10, title: 't', body: NoteBody.empty);
-    expect(await store.draft(key), isNotNull);
-    await store.save(input(nov10, 't'), draftKey: key);
-    expect(await store.draft(key), isNull);
-  });
-
-  test('month and prefix queries are oldest first', () async {
-    await store.save(input(nov11, 'B'));
-    await store.save(input(nov10, 'A'));
-    await store.save(input(const Day(2026, 12, 1), 'C'));
-    final month = await store.watchMonth(2026, 11).first;
-    expect(month.map((d) => d.title), ['A', 'B']);
-    final year = await store.watchPrefix('2026-').first;
-    expect(year.map((d) => d.title), ['A', 'B', 'C']);
-  });
-
-  test('image cleanup keeps referenced and fresh files, deletes old orphans', () async {
-    File img(String id, {bool old = true}) {
-      final f = store.imageFile(id)..writeAsBytesSync([1, 2, 3]);
-      if (old) f.setLastModifiedSync(DateTime.now().subtract(const Duration(hours: 1)));
-      return f;
-    }
-
-    final kept = img('kept');
-    final orphan = img('orphan');
-    final fresh = img('fresh', old: false);
-    final inDraft = img('draft');
-    final body = '[{"insert":{"note_image":"${const ImageRef('kept', 1, 1).encode().replaceAll('"', r'\"')}"}},{"insert":"\\n"}]';
-    final draftBody = body.replaceAll('kept', 'draft');
-    await store.saveDraft(key: 'new:2026-11-12', day: const Day(2026, 11, 12), title: '', body: draftBody);
-    // Saving runs the cleanup too.
-    await store.save(input(nov10, 'with image', body: body));
-    expect(kept.existsSync(), isTrue);
-    expect(inDraft.existsSync(), isTrue);
-    expect(fresh.existsSync(), isTrue);
-    expect(orphan.existsSync(), isFalse);
-  });
-
-  test('video cleanup: a used video and its cover stay, an unused video goes, a half-made one is left alone', () async {
-    final old = DateTime.now().subtract(const Duration(hours: 2));
-    File aged(File f, {DateTime? at}) {
-      f.parent.createSync(recursive: true);
-      f.writeAsBytesSync([1, 2, 3]);
-      f.setLastModifiedSync(at ?? old);
-      return f;
-    }
-
-    final used = aged(store.videoFile('v-used')), cover = aged(store.imageFile('c-used'));
-    final orphan = aged(store.videoFile('v-orphan'));
-    final working = aged(File('${store.videoFile('v-new').path}.part'), at: DateTime.now());
-    final abandoned = aged(File('${store.videoFile('v-dead').path}.part'));
-    await store.addVideo('v-used');
-    await store.addVideo('v-orphan');
-    const ref = VideoRef(id: 'v-used', coverId: 'c-used', width: 10, height: 10, durationMs: 1000);
-    final body = jsonEncode([
-      {'insert': {NoteBody.videoType: ref.encode()}},
-      {'insert': '\n'},
-    ]);
-    final d = await store.save(input(nov10, 'with video', body: body));
-    expect(used.existsSync(), isTrue);
-    expect(cover.existsSync(), isTrue);
-    expect(orphan.existsSync(), isFalse);
-    expect(await store.mediaRow('v-orphan'), isNull);
-    expect(working.existsSync(), isTrue, reason: 'a video being shrunk right now');
-    expect(abandoned.existsSync(), isFalse, reason: 'left by an app closed while shrinking');
-
-    await store.delete(d.id);
-    expect(used.existsSync(), isFalse);
-    expect(cover.existsSync(), isFalse);
-    expect(await store.counts(), containsPair('videos', 0));
-  });
-
-  String bodyWith(String imageId) => jsonEncode([
-        {'insert': {NoteBody.imageType: ImageRef(imageId, 1, 1).encode()}},
-        {'insert': '\n'},
-      ]);
-
-  File oldImage(String id) => store.imageFile(id)
-    ..writeAsBytesSync([1, 2, 3])
-    ..setLastModifiedSync(DateTime.now().subtract(const Duration(hours: 1)));
-
-  // An import, and bringing images back from the cloud, write `<name>.part` and then rename it.
-  test('files that get their final name while a note is being saved don\'t make the save fail', () async {
-    var done = false;
-    Future<void> import(int n) async {
-      final whole = store.imageFile('in$n'), part = File('${whole.path}.part');
-      await part.writeAsBytes([1]);
-      while (!done) {
-        await part.rename(whole.path);
-        await whole.rename(part.path);
+    test('saving a note that was deleted or put in the trash meanwhile brings it back', () async {
+      final a = await add('甲'), b = await add('乙');
+      await store.trashNotes([a.id]);
+      await store.deleteForGood([b.id]);
+      for (final n in [a, b]) {
+        await store.save(NoteInput(id: n.id, notebookId: n.notebookId, title: '${n.title}改', body: n.body, baseRev: n.contentRev));
       }
+      expect(await list(const NoteFilter()), unorderedEquals(['甲改', '乙改']));
+    });
+  });
+
+  group('notebooks', () {
+    test('there is always a default one, the same on every phone', () async {
+      expect(await store.defaultNotebook(), Store.firstNotebook);
+      final b = (await store.watchNotebooks().first).single;
+      expect((b.name, b.isDefault, b.notes), ('我的記事本', true, 0));
+      await expectLater(store.deleteNotebook(b.id), throwsA(isA<InputProblem>()));
+    });
+
+    test('names are needed, limited and not repeated', () async {
+      final id = await store.createNotebook(' 食譜 ');
+      for (final bad in ['', '食譜', '字' * 31]) {
+        await expectLater(store.createNotebook(bad), throwsA(isA<InputProblem>()));
+      }
+      await store.renameNotebook(id, '食譜');
+      await store.renameNotebook(id, '旅行');
+      await store.createNotebook('食譜');
+    });
+
+    test('deleting one moves its notes, trashed ones too, to the default one', () async {
+      final id = await store.createNotebook('食譜');
+      final a = await add('甲', notebook: id), b = await add('乙', notebook: id);
+      await store.trashNotes([b.id]);
+      await store.deleteNotebook(id);
+      expect((await store.byId(a.id))!.notebookId, Store.firstNotebook);
+      expect((await store.byId(b.id))!.notebookId, Store.firstNotebook);
+      expect((await store.watchNotebooks().first).single.notes, 1);
+    });
+
+    test('the default can be another one, and then the first one can go', () async {
+      final id = await store.createNotebook('食譜');
+      await store.setDefaultNotebook(id);
+      await store.deleteNotebook(Store.firstNotebook);
+      expect(await store.defaultNotebook(), id);
+    });
+
+    test('a note whose notebook is not here yet shows in the default one, unchanged', () async {
+      final n = await add('甲', notebook: 'not-here');
+      expect(await list(const NoteFilter(notebookId: Store.firstNotebook)), ['甲']);
+      expect((await store.watchNotebooks().first).single.notes, 1);
+      await store.adoptStrayNotes();
+      expect((await store.byId(n.id))!.notebookId, 'not-here');
+    });
+  });
+
+  group('lists', () {
+    test('every filter, together and alone', () async {
+      final food = await store.createNotebook('食譜');
+      final a = await add('An Apple', body: text('紅色'));
+      final b = await add('蛋糕', body: withImage('i', t: '100%_糖'), notebook: food);
+      await store.setTags(b.id, ['甜', '難']);
+      await store.starNote(b.id, true);
+      await store.setReminder(a.id, 9);
+      expect(await list(const NoteFilter(text: ' apple ')), ['An Apple']);
+      expect(await list(const NoteFilter(text: 'AnApple')), isEmpty);
+      expect(await list(const NoteFilter(text: '紅色', scope: SearchScope.title)), isEmpty);
+      expect(await list(const NoteFilter(text: '紅色', scope: SearchScope.body)), ['An Apple']);
+      expect(await list(const NoteFilter(text: '0%_')), ['蛋糕'], reason: 'the signs mean themselves');
+      expect(await list(const NoteFilter(text: '%')), ['蛋糕']);
+      expect(await list(NoteFilter(notebookId: food)), ['蛋糕']);
+      expect(await list(const NoteFilter(tag: '甜', starred: true, media: {MediaKind.image, MediaKind.video})), ['蛋糕']);
+      expect(await list(const NoteFilter(tag: '甜', hasReminder: true)), isEmpty);
+      expect(await list(const NoteFilter(hasReminder: true)), ['An Apple']);
+      const today = DayRange(Day(2026, 12, 14), null), before = DayRange(null, Day(2026, 12, 13));
+      expect(await list(const NoteFilter(created: today, updated: today)), hasLength(2));
+      expect(await list(const NoteFilter(created: before)), isEmpty);
+      expect(await store.watchTags().first, {'甜': 1, '難': 1});
+    });
+
+    test('a cover is not a picture', () async {
+      const gif = AnimationRef(id: 'a', ext: 'gif', coverId: 'c', width: 1, height: 1, bytes: 1);
+      await add('動', body: jsonEncode([{'insert': {NoteBody.animationType: gif.encode()}}, {'insert': '\n'}]));
+      expect(await list(const NoteFilter(media: {MediaKind.image})), isEmpty);
+      final s = (await store.watchNotes(const NoteFilter(media: {MediaKind.animation})).first).single;
+      expect((s.hasImage, s.hasAnimation, s.hasVideo), (false, true, false));
+    });
+
+    test('order by edit and by creation', () async {
+      final a = await add('甲');
+      await add('乙');
+      now = now.add(const Duration(minutes: 1));
+      await store.save(NoteInput(id: a.id, notebookId: a.notebookId, title: '甲', body: text('改'), baseRev: a.contentRev));
+      expect(await list(const NoteFilter()), ['甲', '乙']);
+      expect(await list(const NoteFilter(), NoteSort.created), ['乙', '甲']);
+    });
+
+    test('two thousand notes list and search quickly', () async {
+      await store.db.batch((b) {
+        for (var i = 0; i < 2000; i++) {
+          b.insert(store.db.notes, Store.bodyColumns(text('第 $i 則 ${'內文 ' * 300}')).copyWith(
+              id: Value('n$i'), notebookId: const Value('default'), title: Value('標題 $i'), createdAt: Value(i),
+              updatedAt: Value(i), contentRev: const Value('r'), metaAt: const Value(0), metaRev: const Value('r')));
+        }
+      });
+      final t = Stopwatch()..start();
+      expect(await list(const NoteFilter()), hasLength(2000));
+      expect(await list(const NoteFilter(text: '第 1999 則')), ['標題 1999']);
+      expect(t.elapsedMilliseconds, lessThan(1500));
+    });
+  });
+
+  group('trash', () {
+    test('out of every list, back on restore, gone after 30 days', () async {
+      final a = await add('甲'), b = await add('乙');
+      await store.trashNotes([a.id, b.id]);
+      expect(await list(const NoteFilter()), isEmpty);
+      expect(await list(const NoteFilter(trashed: true)), hasLength(2));
+      await store.restoreNotes([a.id]);
+      expect(await list(const NoteFilter()), ['甲']);
+      now = now.add(Timing.trashKeep - const Duration(minutes: 1));
+      await store.emptyOldTrash();
+      expect(await store.byId(b.id), isNotNull);
+      now = now.add(const Duration(minutes: 2));
+      await store.emptyOldTrash();
+      expect(await store.byId(b.id), isNull);
+    });
+
+    test('a note deleted for good keeps nothing that was written', () async {
+      final n = await add('秘密', body: withImage('i', t: '內容'));
+      await store.setTags(n.id, ['標']);
+      await store.deleteForGood([n.id]);
+      final r = await row(n.id);
+      expect((r.title, r.bodyPlain, r.media, r.tags, r.deleted), ('', '', '[]', '[]', true));
+      await store.starNote(n.id, true);
+      expect((await row(n.id)).deleted, isTrue);
+    });
+  });
+
+  test('a tag is renamed, merged and taken off everywhere', () async {
+    final a = await add('甲'), b = await add('乙');
+    await store.setTags(a.id, ['x', 'y', 'x']);
+    await store.setTags(b.id, ['x']);
+    await store.replaceTag('x', 'y');
+    expect((await store.byId(a.id))!.tags, ['y']);
+    await store.replaceTag('y', null);
+    expect(await store.watchTags().first, isEmpty);
+    await expectLater(store.setTags(a.id, [for (var i = 0; i < 21; i++) '$i']), throwsA(isA<InputProblem>()));
+  });
+
+  group('files', () {
+    const image = MediaFile('i', MediaKind.image, 'jpg');
+    const original = MediaFile('o', MediaKind.original, 'png');
+    Future<File> put(MediaFile f, {bool cached = false, Duration age = const Duration(hours: 1)}) async {
+      final file = cached ? store.cachedFile(f) : store.mediaFile(f);
+      await file.create(recursive: true);
+      await file.writeAsString(f.id);
+      await file.setLastModified(DateTime.now().subtract(age));
+      return file;
     }
 
-    final imports = [for (var n = 0; n < 4; n++) import(n)];
-    for (var i = 0; i < 100; i++) {
-      await store.save(input(nov10.addDays(i), '$i'));
-      final orphan = oldImage('orphan$i');
+    String full() => jsonEncode([
+          {'insert': {NoteBody.imageType: const ImageRef('i', 1, 1, original: OriginalRef(id: 'o', ext: 'png', bytes: 1)).encode()}},
+          {'insert': '\n'},
+        ]);
+
+    test('unused ones go whatever their extension, used ones stay: notes, trash, drafts', () async {
+      final files = [await put(image), await put(original)];
+      final n = await add('圖', body: full());
+      expect(files.every((f) => f.existsSync()), isTrue);
+      await store.trashNotes([n.id]);
       await store.cleanupMedia();
-      expect(orphan.existsSync(), isFalse, reason: 'the clean-up goes on to the other files');
-    }
-    done = true;
-    await Future.wait(imports);
-    expect(await store.counts(), containsPair('notes', 100));
+      expect(files.every((f) => f.existsSync()), isTrue, reason: 'the trash still uses them');
+      await store.saveDraft(key: 'new:1', notebookId: 'default', title: '', body: full());
+      await store.deleteForGood([n.id]);
+      expect(files.every((f) => f.existsSync()), isTrue, reason: 'the draft uses them');
+      await store.deleteDraft('new:1');
+      await store.cleanupMedia();
+      expect(files.any((f) => f.existsSync()), isFalse);
+    });
+
+    test('a just-added file and, when a note may be open, anything newer than a week are left', () async {
+      final fresh = await put(image, age: Duration.zero), day = await put(original);
+      await store.cleanupMedia(onlyOld: true);
+      expect((fresh.existsSync(), day.existsSync()), (true, true));
+      await store.cleanupMedia();
+      expect((fresh.existsSync(), day.existsSync()), (true, false));
+    });
+
+    test('one uploaded moves to the cache when it was seen lately, and goes at once when not', () async {
+      await put(image);
+      await put(original, age: const Duration(days: 8));
+      for (final f in [image, original]) {
+        await store.addMedia(f);
+        await store.giveUpOwn(f);
+        expect(store.mediaFile(f).existsSync(), isFalse);
+        expect((await store.mediaRow(f.id))!.hasLocal, isFalse);
+      }
+      expect((store.cachedFile(image).existsSync(), store.cachedFile(original).existsSync()), (true, false));
+    });
+
+    test('cached ones are due after a week without a look', () async {
+      await put(image, cached: true, age: const Duration(days: 8));
+      await put(original, cached: true, age: const Duration(days: 6));
+      expect(await store.dueCached(), [image]);
+      await store.markSeen(store.cachedFile(image));
+      expect(await store.dueCached(), isEmpty);
+      expect((await store.mediaBytes()).cached, 2);
+    });
+
+    test('a failing clean-up never makes a save fail', () async {
+      await store.db.customStatement('ALTER TABLE media RENAME TO elsewhere');
+      await put(image);
+      expect((await add('照樣存')).title, '照樣存');
+    });
   });
 
-  test('a saved note is saved, whatever becomes of the clean-up after it', () async {
-    await store.db.customStatement('ALTER TABLE media RENAME TO media_elsewhere');
-    final d = await store.save(input(nov10, 'A'));
-    expect((await store.noteOn(nov10))!.id, d.id);
-    await store.delete(d.id);
-    expect(await store.noteOn(nov10), isNull);
-    await store.db.customStatement('ALTER TABLE media_elsewhere RENAME TO media');
-  });
-
-  test('what is in use is read as of one moment: a note being saved is in it, or its draft', () async {
-    final key = Store.newDraftKey(nov10);
-    await store.saveDraft(key: key, day: nov10, title: 't', body: bodyWith('i'));
-    final (used, inUse, _) = await (
-      store.usedMediaIds(),
-      store.mediaInUse(),
-      store.save(input(nov10, 't', body: bodyWith('i')), draftKey: key),
-    ).wait;
-    expect({...used.notes, ...used.drafts}, {'i'});
-    expect(inUse.keys, ['i']);
-  });
-
-  test('an image put back into a draft while the clean-up is on its way stays', () async {
-    final f = oldImage('back');
-    final cleaning = store.cleanupMedia();
-    await store.saveDraft(key: 'new:$nov10', day: nov10, title: '', body: bodyWith('back'));
-    await cleaning;
-    expect(f.existsSync(), isTrue);
-  });
-
-  test('an upload that ends while the clean-up is on its way keeps its row: the sync deletes the cloud copy', () async {
-    // Many, so that the clean-up is still at it when the uploads end.
-    for (var i = 0; i < 40; i++) {
-      oldImage('up$i');
-      await store.addImage('up$i');
-    }
-    final cleaning = store.cleanupMedia();
-    final kept = <String>{};
-    for (var i = 39; i >= 0; i--) {
-      if (await store.setMediaCloud('up$i', fileId: 'f$i', md5: null)) kept.add('up$i');
-    }
-    await cleaning;
-    final rows = await store.mediaRows();
-    expect({for (final r in rows) r.id}, kept);
-    expect(rows.where((r) => r.hasLocal), isEmpty);
-    expect(images.listSync(), isEmpty);
-  });
-
-  test('images an import puts into a note while the clean-up is on its way stay', () async {
-    for (var i = 0; i < 300; i++) {
-      oldImage('orphan$i');
-    }
-    for (var i = 0; i < 30; i++) {
-      store.imageFile('in$i').writeAsBytesSync([1]); // just copied, in no note yet
-    }
-    final cleaning = store.cleanupMedia();
-    while (images.listSync().length == 330) {
-      await Future<void>.delayed(Duration.zero); // until it knows what is in use and begins to delete
-    }
-    for (var i = 0; i < 30; i++) {
-      await store.markUnseen('in$i', MediaKind.image); // the note is stored now
-    }
-    await cleaning;
-    expect(images.listSync(), hasLength(30));
-  });
-
-  test('giving up the phone\'s own file: one just added is moved to the cache, an old one goes', () async {
-    final fresh = store.imageFile('fresh')..writeAsBytesSync([1, 2, 3]);
-    final old = oldImage('old')..setLastModifiedSync(DateTime.now().subtract(const Duration(days: 8)));
-    final added = DateTime.now().subtract(const Duration(days: 3));
-    fresh.setLastModifiedSync(added);
-    for (final id in ['fresh', 'old']) {
-      await store.addImage(id);
-      await store.giveUpOwn(id, MediaKind.image);
-      expect((await store.mediaRow(id))!.hasLocal, isFalse);
-    }
-    expect((fresh.existsSync(), old.existsSync()), (false, false));
-    expect(store.cachedImageFile('old').existsSync(), isFalse);
-    expect(store.cachedImageFile('fresh').readAsBytesSync(), [1, 2, 3]);
-    expect(store.cachedImageFile('fresh').lastModifiedSync().difference(added).inMinutes, 0,
-        reason: 'its 7 days go on, they don\'t start again');
-  });
-
-  test('a file that can\'t be moved to the cache folder just goes: the cloud has it', () async {
-    final own = store.imageFile('x')..writeAsBytesSync([1]);
-    await store.addImage('x');
-    // Something in the way of the folder.
-    File(store.cachedImageFile('x').parent.path).writeAsBytesSync([0]);
-    await store.giveUpOwn('x', MediaKind.image);
-    expect(own.existsSync(), isFalse);
-    expect((await store.mediaRow('x'))!.hasLocal, isFalse);
-    File(store.cachedImageFile('x').parent.path).deleteSync();
-  });
-
-  test('a download that can\'t be moved out of the cache folder is copied, and doesn\'t stay there', () async {
-    final cached = store.cachedImageFile('c')
-      ..createSync(recursive: true)
-      ..writeAsBytesSync([1, 2, 3]);
-    expect(
-        await IOOverrides.runWithIOOverrides(
-            () => store.takeFromCache('c', MediaKind.image, move: true), _NothingMovesOut()),
-        isTrue);
-    expect(store.imageFile('c').readAsBytesSync(), [1, 2, 3]);
-    expect((await store.mediaRow('c'))!.hasLocal, isTrue);
-    expect(cached.existsSync(), isFalse);
-    expect(images.listSync(), hasLength(1), reason: 'no half copy either');
-  });
-
-  test('deleting a note removes its images (once old enough)', () async {
-    final f = store.imageFile('x')..writeAsBytesSync([1]);
-    f.setLastModifiedSync(DateTime.now().subtract(const Duration(hours: 1)));
-    final body = '[{"insert":{"note_image":"${const ImageRef('x', 1, 1).encode().replaceAll('"', r'\"')}"}},{"insert":"\\n"}]';
-    final d = await store.save(input(nov10, 'img', body: body));
-    expect(f.existsSync(), isTrue);
-    await store.delete(d.id);
-    expect(f.existsSync(), isFalse);
-  });
-
-  test('the mood is saved, changed, taken away, and kept in drafts; a tombstone keeps none', () async {
-    final d = await store.save(NoteInput(day: nov10, title: 'A', body: NoteBody.empty, mood: Mood.happy));
-    expect(d.mood, Mood.happy);
-    expect((await store.noteOn(nov10))!.mood, Mood.happy);
-    expect((await store.save(NoteInput(id: d.id, day: nov10, title: 'A', body: NoteBody.empty, mood: Mood.upset))).mood,
-        Mood.upset);
-    expect((await store.save(NoteInput(id: d.id, day: nov10, title: 'A', body: NoteBody.empty))).mood, isNull);
-    expect((await store.save(input(nov11, 'B'))).mood, isNull, reason: 'no mood unless one is chosen');
-
-    final key = Store.editDraftKey(d.id);
-    await store.saveDraft(key: key, noteId: d.id, day: nov10, title: 'A', body: NoteBody.empty, mood: Mood.gloomy);
-    expect(Mood.tryParse((await store.draft(key))!.mood), Mood.gloomy);
-
-    await store.save(NoteInput(id: d.id, day: nov10, title: 'A', body: NoteBody.empty, mood: Mood.calm));
-    await store.delete(d.id);
-    final row = (await store.allNoteRows()).singleWhere((r) => r.id == d.id);
-    expect(row.mood, isNull);
+  test('drafts keep the version that was being edited', () async {
+    await store.saveDraft(key: 'edit:n', noteId: 'n', notebookId: 'b', title: 't', body: text('x'), baseRev: 'r1');
+    final d = (await store.draft('edit:n'))!;
+    expect((d.baseRev, d.noteId, d.notebookId), ('r1', 'n', 'b'));
   });
 }

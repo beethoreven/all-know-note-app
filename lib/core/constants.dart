@@ -2,18 +2,21 @@
 library;
 
 abstract final class Limits {
-  /// Title: required, single line, at most 20 characters (an emoji counts as one).
-  static const titleMaxChars = 20;
+  /// Title: optional, single line, at most 100 characters (an emoji counts as one).
+  static const titleMaxChars = 100;
+
+  static const notebookNameMaxChars = 30;
+  static const tagMaxChars = 20;
+  static const tagsPerNote = 20;
 
   /// User name shown as「名字的筆記」: at most 8 characters.
   static const userNameMaxChars = 8;
 
-  /// Search text: 10 characters for now, to be tuned against the real layout width.
-  static const searchMaxChars = 10;
+  static const searchMaxChars = 50;
 
-  /// Years the calendar, filter and date picker offer.
-  static const yearMin = 2020;
-  static const yearMax = 2080;
+  /// The largest files a note takes: a moving picture is held in memory while it plays.
+  static const animationMaxBytes = 50 * 1024 * 1024;
+  static const originalMaxBytes = 100 * 1024 * 1024;
 
   /// Feedback: description ≤ 1000 characters, 3 a day, unsent reports kept 30 days
   /// and retried at most 5 times a day.
@@ -28,14 +31,8 @@ abstract final class Limits {
 }
 
 abstract final class Timing {
-  /// Changing month, as paged views on Android and iOS do: either a quick flick (released at
-  /// [monthFlingVelocity] logical pixels a second or faster, after moving at least
-  /// [monthFlingMinDistance]; the flick's direction decides), or a slow drag released past
-  /// [monthSwipeFraction] of the width. Anything else springs back.
-  static const monthSwipeFraction = 0.5;
-  static const monthFlingVelocity = 400.0;
-  static const monthFlingMinDistance = 25.0;
-  static const monthSlide = Duration(milliseconds: 220);
+  /// A note in the trash is deleted for good after this long.
+  static const trashKeep = Duration(days: 30);
 
   /// While writing, an unsaved draft is written to the phone this often.
   static const draftSaveInterval = Duration(seconds: 3);
