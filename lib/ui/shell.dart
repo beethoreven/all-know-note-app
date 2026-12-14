@@ -6,8 +6,12 @@ import '../core/log.dart';
 import '../services/auth_service.dart';
 import 'widgets/common.dart';
 
-import 'calendar/calendar_tab.dart';
-import 'filter/filter_tab.dart';
+import '../domain/note_filter.dart';
+import 'editor/note_page.dart';
+import 'notes/note_list.dart';
+import 'notes/notebooks_tab.dart';
+import 'notes/tags_page.dart';
+import 'notes/trash_page.dart';
 import 'search/search_tab.dart';
 import 'settings/settings_page.dart';
 import 'settings/feedback_page.dart';
@@ -16,12 +20,16 @@ import 'settings/text_pages.dart';
 import 'theme.dart';
 import '../state/providers.dart';
 
-/// A page opened from the ⋮ menu; it replaces the tab content and the top bar shows a back arrow.
+/// A page that takes the place of the tab: one of the ⋮ menu, or an open notebook. The top bar shows a
+/// back arrow.
 class SubPage {
-  const SubPage(this.title, this.builder);
+  const SubPage(this.title, this.builder, {this.notebookId});
 
   final String title;
   final WidgetBuilder builder;
+
+  /// The notebook that is open: new notes go into it.
+  final String? notebookId;
 }
 
 class ShellState {
@@ -48,14 +56,15 @@ class ShellController extends Notifier<ShellState> {
 
 final shellProvider = NotifierProvider<ShellController, ShellState>(ShellController.new);
 
-/// Main screen: top bar「名字的筆記」with the ⋮ menu; bottom bar with
-/// 行事曆／篩選／搜尋 and a greyed-out fourth tab reserved for later.
+/// Main screen: top bar「名字的筆記」with the ⋮ menu, four tabs, and ＋ for a new note wherever notes are
+/// shown.
 class MainShell extends ConsumerWidget {
   const MainShell({super.key});
 
   static const _tabs = [
-    (Icons.calendar_month_rounded, '行事曆'),
-    (Icons.filter_list_rounded, '篩選'),
+    (Icons.description_outlined, '筆記'),
+    (Icons.book_outlined, '記事本'),
+    (Icons.star_outline_rounded, '星號'),
     (Icons.search_rounded, '搜尋'),
   ];
 
@@ -73,7 +82,19 @@ class MainShell extends ConsumerWidget {
         appBar: _TopBar(sub: sub),
         body: sub != null
             ? sub.builder(context)
-            : IndexedStack(index: shell.tab, children: const [CalendarTab(), FilterTab(), SearchTab()]),
+            : IndexedStack(index: shell.tab, children: const [
+                NoteListView(filter: NoteFilter(), empty: '還沒有筆記\n按右下角的＋開始寫'),
+                NotebooksTab(),
+                StarredTab(),
+                SearchTab(),
+              ]),
+        floatingActionButton: sub == null || sub.notebookId != null
+            ? FloatingActionButton(
+                tooltip: '新增筆記',
+                onPressed: () => openNote(context, notebookId: sub?.notebookId),
+                child: const Icon(Icons.add_rounded),
+              )
+            : null,
         bottomNavigationBar: Container(
           decoration: BoxDecoration(
             color: c.surface,
@@ -94,10 +115,6 @@ class MainShell extends ConsumerWidget {
                         onTap: () => ref.read(shellProvider.notifier).selectTab(i),
                       ),
                     ),
-                  // Tab 4 is reserved: shown greyed out, does nothing.
-                  const Expanded(
-                    child: _TabItem(icon: Icons.more_horiz_rounded, label: '即將推出', selected: false, onTap: null),
-                  ),
                 ],
               ),
             ),
@@ -114,19 +131,17 @@ class _TabItem extends StatelessWidget {
   final IconData icon;
   final String label;
   final bool selected;
-  final VoidCallback? onTap;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    final disabled = onTap == null;
-    final color = disabled ? c.muted.withValues(alpha: 0.45) : (selected ? c.accent : c.text2);
+    final color = selected ? c.accent : c.text2;
     return InkWell(
       onTap: onTap,
       child: Semantics(
         selected: selected,
         button: true,
-        enabled: !disabled,
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
@@ -171,25 +186,24 @@ class _TopBar extends ConsumerWidget implements PreferredSizeWidget {
       title: Text(sub?.title ?? '$name的筆記', overflow: TextOverflow.ellipsis),
       actions: [
         const _AccountButton(),
-        PopupMenuButton<int>(
+        PopupMenuButton<SubPage>(
           tooltip: '更多',
           icon: const Icon(Icons.more_vert_rounded),
           color: c.surface2,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          onSelected: (i) => ref.read(shellProvider.notifier).open(switch (i) {
-            0 => SubPage('App 設定', (_) => const SettingsPage()),
-            1 => SubPage('匯入/匯出', (_) => const ImportExportPage()),
-            2 => SubPage('使用者條款', (_) => const LegalPage(key: ValueKey('terms'), asset: 'terms')),
-            3 => SubPage('隱私權政策', (_) => const LegalPage(key: ValueKey('privacy'), asset: 'privacy')),
-            _ => SubPage('意見回饋', (_) => const FeedbackPage()),
-          }),
-          itemBuilder: (_) => const [
-            PopupMenuItem(value: 0, child: Text('App 設定')),
-            PopupMenuItem(value: 1, child: Text('匯入/匯出')),
-            PopupMenuItem(value: 2, child: Text('使用者條款')),
-            PopupMenuItem(value: 3, child: Text('隱私權政策')),
-            PopupMenuDivider(),
-            PopupMenuItem(value: 4, child: Text('意見回饋')),
+          onSelected: (page) => ref.read(shellProvider.notifier).open(page),
+          itemBuilder: (_) => [
+            for (final page in <SubPage?>[
+              SubPage('App 設定', (_) => const SettingsPage()),
+              SubPage('標籤', (_) => const TagsPage()),
+              SubPage('垃圾桶', (_) => const TrashPage()),
+              SubPage('匯入/匯出', (_) => const ImportExportPage()),
+              null,
+              SubPage('使用者條款', (_) => const LegalPage(key: ValueKey('terms'), asset: 'terms')),
+              SubPage('隱私權政策', (_) => const LegalPage(key: ValueKey('privacy'), asset: 'privacy')),
+              SubPage('意見回饋', (_) => const FeedbackPage()),
+            ])
+              if (page == null) const PopupMenuDivider() else PopupMenuItem(value: page, child: Text(page.title)),
           ],
         ),
         const SizedBox(width: 4),

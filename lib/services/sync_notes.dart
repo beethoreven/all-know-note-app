@@ -113,15 +113,8 @@ extension _SyncNotes on SyncEngine {
         complete = false;
         return;
       }
-      switch (await _merge(remote, v)) {
-        case null:
-          // Saved here while this was on its way: looked at again right after.
-          complete = false;
-          _again = true;
-        case final copy:
-          down++;
-          if (copy) conflicts++;
-      }
+      down++;
+      if (await _merge(remote)) conflicts++;
     });
 
     // Sent before and gone from the cloud (the user deleted the app's hidden data): they go up again.
@@ -186,36 +179,30 @@ extension _SyncNotes on SyncEngine {
       (store.db.update(store.db.notes)..where((t) => t.id.equals(id)))
           .write(NotesCompanion(cloudContentRev: Value(content), cloudMetaRev: Value(meta)));
 
-  /// Brings the cloud's version of a note in. [seen] is what this phone had when the pass looked; null
-  /// when it had none. Returns whether two versions of the text had to be kept, or null when the note was
-  /// changed here in between and nothing was done.
+  /// Brings the cloud's version of a note in. Returns whether two versions of the text had to be kept.
+  ///
+  /// ★ What this phone has is read in the same transaction: the user may have saved the note while the
+  ///   cloud's version was on its way, and that is a change like any other.
   ///
   /// - Changed on one side: that side.
   /// - Text changed on both: the later one stays, the other becomes a note of its own.
   /// - Star, notebook, tags, reminder, trash changed on both: the later set.
   /// - Deleted for good on one side, changed on the other without knowing: the note stays.
-  Future<bool?> _merge(NoteRow remote, _Versions? seen) => store.db.transaction(() async {
+  Future<bool> _merge(NoteRow remote) => store.db.transaction(() async {
         final db = store.db;
         final mine = await (db.select(db.notes)..where((t) => t.id.equals(remote.id))).getSingleOrNull();
         if (mine == null) {
           if (!remote.deleted) await db.into(db.notes).insert(remote);
           return false;
         }
-        if (seen == null || mine.contentRev != seen.content || mine.metaRev != seen.meta) return null;
         final textHere = mine.contentRev != mine.cloudContentRev, metaHere = mine.metaRev != mine.cloudMetaRev;
         final textThere = remote.contentRev != mine.cloudContentRev, metaThere = remote.metaRev != mine.cloudMetaRev;
         var copied = false;
         final NoteRow result;
         if (remote.deleted != mine.deleted) {
-          // mine deleted → the cloud's version is news to this phone, whatever it changed.
-          final stays = mine.deleted ? remote : mine;
-          final here = !mine.deleted && (textHere || metaHere);
-          result = mine.deleted
-              ? stays
-              : here
-                  // A version of its own: the other phone has emptied the text under the old one.
-                  ? mine.copyWith(contentRev: Store.newId(), metaRev: Store.newId(), metaAt: TimeRules.nowMs())
-                  : remote;
+          // Deleted here: what the other phone did since is a change this phone didn't know about.
+          // Deleted there: the same, when there is one here.
+          result = mine.deleted || !(textHere || metaHere) ? remote : mine;
         } else {
           var text = textThere ? remote : mine;
           if (textThere && textHere && !(remote.title == mine.title && remote.body == mine.body)) {

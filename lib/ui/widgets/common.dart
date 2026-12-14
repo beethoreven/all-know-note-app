@@ -3,6 +3,13 @@ import 'package:flutter/material.dart';
 
 import '../theme.dart';
 
+/// A size as people read it: 820 KB, 3.4 MB, 1.8 GB.
+String sizeText(int bytes) => switch (bytes) {
+      < 1000 * 1024 => '${(bytes / 1024).ceil()} KB',
+      < 1000 * 1024 * 1024 => '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB',
+      _ => '${(bytes / 1024 / 1024 / 1024).toStringAsFixed(2)} GB',
+    };
+
 /// A short message at the bottom of the screen.
 void toast(BuildContext context, String message, {Duration duration = const Duration(seconds: 2)}) {
   final messenger = ScaffoldMessenger.maybeOf(context);

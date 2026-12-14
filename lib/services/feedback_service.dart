@@ -109,7 +109,6 @@ class FeedbackService {
     final s = await store.allSettings();
     final counts = await store.counts();
     return {
-      'week_start': s[Keys.weekStart] ?? 'monday',
       'theme': s[Keys.theme] ?? 'system',
       'sync_notes': s[SyncKeys.notes] == '1',
       'sync_media': s[SyncKeys.media] == '1',
@@ -193,7 +192,7 @@ class FeedbackService {
       ('App 版本', '${appVersion()}(${buildNumber()})'),
       ('手機', '${body['device_model']},${body['os_version']}'),
       ('設定摘要',
-          '筆記 ${summary['notes']} 篇、圖片 ${summary['images']} 張、影片 ${summary['videos']} 段（只有數量，不含筆記的標題與內容）'),
+          '筆記 ${summary['notes']} 則、記事本 ${summary['notebooks']} 本、圖片與影片 ${summary['files']} 個（只有數量，不含標題與內容）'),
       if (kind == FeedbackKind.problem) ...[
         ('手機狀態', '剩餘空間、電量、網路類型等'),
         ('雲端狀態', '同步是否成功、最後一次檢查的結果'),

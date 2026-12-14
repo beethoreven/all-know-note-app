@@ -229,6 +229,8 @@ extension StoreMedia on Store {
     return due;
   }
 
+  Future<List<MediaFile>> allCached() async => [for (final (f, _) in await _mediaIn(cacheDir)) f];
+
   /// Whether that (still) holds for one of them: somebody may have opened it since.
   Future<bool> isDue(MediaFile f) async {
     try {

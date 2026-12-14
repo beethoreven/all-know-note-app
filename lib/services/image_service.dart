@@ -1,21 +1,54 @@
+import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../core/constants.dart';
+import '../core/files.dart';
+import '../core/log.dart';
 import '../data/store.dart';
 import '../domain/note.dart';
 import 'cache_leftovers.dart';
 
+/// A picture chosen in the photo library: the picker's copy of it, nothing is stored yet.
+class PickedPicture {
+  const PickedPicture({required this.file, required this.bytes, required this.ext, required this.moving});
+
+  final File file;
+  final int bytes;
+
+  /// What it really is, by its content; null for a format a note can't keep untouched.
+  final String? ext;
+
+  /// Has more than one frame.
+  final bool moving;
+
+  bool get canKeepOriginal => ext != null && MediaKind.original.types.containsKey(ext) && bytes <= Limits.originalMaxBytes;
+}
+
+/// Why a picture wasn't added; the message is for the user.
+class ImageProblem implements Exception {
+  const ImageProblem(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 /// Adding a picture to a note.
 ///
 /// - Only from the phone's photo library (the system picker; no permission to read the whole library).
-/// - Whatever the original size: height = 1/3 of the screen height, width by the original ratio;
-///   if that is wider than the screen, width = screen width instead. The stored file *is* the
-///   shrunk one; zooming in later shows that same file.
-/// - Turned upright by its orientation tag first, then saved as JPEG without EXIF (no location).
-/// - The picker's copy of the original doesn't stay in the cache folder (cache_leftovers.dart).
+/// - What the note shows is always a shrunk JPEG: height = 1/3 of the screen height, width by the
+///   original ratio; if that is wider than the screen, width = screen width instead. Upright, without
+///   EXIF (no location).
+/// - 「完整圖片」 keeps the original next to it, byte for byte, whatever it says about itself.
+/// - A moving picture (GIF, WebP) is kept byte for byte with its first frame as the cover: shrinking it
+///   like a photo would stop it.
+/// - The picker's copy doesn't stay in the cache folder (cache_leftovers.dart).
 class ImageService {
   ImageService(this.store, {ImagePicker? picker, this._leftovers = const CacheLeftovers()})
       : _picker = picker ?? ImagePicker();
@@ -26,20 +59,69 @@ class ImageService {
 
   static const quality = 85;
 
-  /// Picks one picture and stores it. [screen] is the screen size in physical pixels.
-  /// Returns null when the user backs out of the picker.
-  Future<ImageRef?> pick(ui.Size screen) async {
+  /// Lets the user pick one. null when they back out. Hand it to [discard] when done with it.
+  Future<PickedPicture?> pick() async {
     final picked = await _picker.pickImage(source: ImageSource.gallery, requestFullMetadata: false);
     if (picked == null) return null;
+    final file = File(picked.path);
     try {
-      return await storeShrunk(await picked.readAsBytes(), screen);
-    } finally {
-      // The full-size original, EXIF included, stored or not.
+      return await look(file);
+    } catch (_) {
       await _leftovers.removePicked(picked.path);
+      rethrow;
     }
   }
 
-  /// The pixel size to store a [width]×[height] (upright) picture at on a [screen]-sized display.
+  /// The full-size original, EXIF included, whether it was stored or not.
+  Future<void> discard(PickedPicture p) => _leftovers.removePicked(p.file.path);
+
+  static Future<PickedPicture> look(File file) async {
+    final raf = await file.open();
+    final Uint8List head;
+    try {
+      head = await raf.read(32);
+    } finally {
+      await raf.close();
+    }
+    final bytes = await file.length(), ext = typeOf(head);
+    var moving = false;
+    if (MediaKind.animation.types.containsKey(ext)) {
+      if (bytes > Limits.animationMaxBytes) {
+        // Too big to look into, and to play.
+        if (ext == 'gif') throw const ImageProblem('GIF 最大 ${Limits.animationMaxBytes ~/ (1024 * 1024)} MB');
+      } else {
+        final buffer = await ui.ImmutableBuffer.fromFilePath(file.path);
+        final codec = await ui.instantiateImageCodecFromBuffer(buffer);
+        moving = codec.frameCount > 1;
+        codec.dispose();
+      }
+    }
+    return PickedPicture(file: file, bytes: bytes, ext: ext, moving: moving);
+  }
+
+  /// A picture's file type by its first bytes. The name says little: pickers and other apps rename.
+  static String? typeOf(List<int> h) {
+    bool at(int i, List<int> want) {
+      if (h.length < i + want.length) return false;
+      for (var k = 0; k < want.length; k++) {
+        if (h[i + k] != want[k]) return false;
+      }
+      return true;
+    }
+
+    if (at(0, const [0xFF, 0xD8, 0xFF])) return 'jpg';
+    if (at(0, const [0x89, 0x50, 0x4E, 0x47])) return 'png';
+    if (at(0, 'GIF8'.codeUnits)) return 'gif';
+    if (at(0, 'RIFF'.codeUnits) && at(8, 'WEBP'.codeUnits)) return 'webp';
+    if (at(4, 'ftyp'.codeUnits) && h.length >= 12) {
+      final brand = String.fromCharCodes(h.sublist(8, 12));
+      if (const {'heic', 'heix', 'hevc', 'heim', 'heis'}.contains(brand)) return 'heic';
+      if (const {'mif1', 'msf1'}.contains(brand)) return 'heif';
+    }
+    return null;
+  }
+
+  /// The pixel size to show a [width]×[height] (upright) picture at on a [screen]-sized display.
   static ({int width, int height}) targetSize(int width, int height, ui.Size screen) {
     var h = screen.height / 3;
     var w = width * h / height;
@@ -52,24 +134,99 @@ class ImageService {
     return (width: w.round().clamp(1, width), height: h.round().clamp(1, height));
   }
 
-  Future<ImageRef> storeShrunk(Uint8List original, ui.Size screen) async {
-    // Pass 1: upright it and drop EXIF without resizing. The plugin resizes *before* rotating and
-    // only knows the raw (unrotated) size, so the exact target can only be computed afterwards.
-    final upright = await FlutterImageCompress.compressWithList(
-      original,
+  /// Stores [p] shrunk, with the original next to it when [full]. [screen] is the screen size in physical
+  /// pixels.
+  Future<ImageRef> add(PickedPicture p, ui.Size screen, {bool full = false}) async {
+    final (bytes, size) = await _shrink(p.file, screen);
+    final image = MediaFile(Store.newId(), MediaKind.image, 'jpg');
+    if (!full) {
+      await _store([(image, (part) => part.writeAsBytes(bytes, flush: true))]);
+      return ImageRef(image.id, size.width, size.height);
+    }
+    if (!p.canKeepOriginal) {
+      throw const ImageProblem('這張圖片不能用「完整圖片」加入（格式不支援，或超過 ${Limits.originalMaxBytes ~/ (1024 * 1024)} MB）');
+    }
+    final original = MediaFile(Store.newId(), MediaKind.original, p.ext!);
+    await _store([
+      (image, (part) => part.writeAsBytes(bytes, flush: true)),
+      (original, (part) => p.file.copy(part.path)),
+    ]);
+    AppLog.info('image.full_added', {'type': p.ext, 'kb': p.bytes ~/ 1024});
+    return ImageRef(image.id, size.width, size.height,
+        original: OriginalRef(id: original.id, ext: original.ext, bytes: p.bytes));
+  }
+
+  Future<AnimationRef> addAnimation(PickedPicture p, ui.Size screen) async {
+    final (bytes, size) = await _firstFrame(p.file, screen);
+    final cover = MediaFile(Store.newId(), MediaKind.image, 'jpg');
+    final animation = MediaFile(Store.newId(), MediaKind.animation, p.ext!);
+    await _store([
+      (cover, (part) => part.writeAsBytes(bytes, flush: true)),
+      (animation, (part) => p.file.copy(part.path)),
+    ]);
+    AppLog.info('image.animation_added', {'type': p.ext, 'kb': p.bytes ~/ 1024});
+    return AnimationRef(
+        id: animation.id, ext: animation.ext, coverId: cover.id, width: size.width, height: size.height, bytes: p.bytes);
+  }
+
+  /// Writes files under temporary names and gives them their own only once all are whole: half a file at
+  /// the real name would be shown (and uploaded). Nothing is left when one fails.
+  Future<void> _store(List<(MediaFile, Future<void> Function(File part))> files) async {
+    final parts = {for (final (f, _) in files) f: File('${store.mediaFile(f).path}.part')};
+    try {
+      for (final (f, write) in files) {
+        await parts[f]!.parent.create(recursive: true);
+        await write(parts[f]!);
+      }
+      for (final (f, _) in files) {
+        await parts[f]!.rename(store.mediaFile(f).path);
+        await store.markSeen(store.mediaFile(f));
+        await store.addMedia(f);
+      }
+    } catch (_) {
+      for (final (f, _) in files) {
+        await deleteIfThere(parts[f]!);
+        await deleteIfThere(store.mediaFile(f));
+        await store.deleteMediaRow(f.id);
+      }
+      rethrow;
+    }
+  }
+
+  Future<(Uint8List, ({int width, int height}))> _shrink(File file, ui.Size screen) async {
+    // Pass 1: upright it and drop EXIF without aiming at a size. The plugin resizes *before* rotating
+    // and only knows the raw (unrotated) size, so the exact target can only be computed afterwards. A
+    // very large photo is read at half, a quarter… of its size: all of a 50-megapixel one would take
+    // 200 MB of memory.
+    var sample = 1;
+    try {
+      final raw = await _sizeOf(await ui.ImmutableBuffer.fromFilePath(file.path));
+      while (max(raw.width, raw.height) ~/ (sample * 2) >= screen.longestSide) {
+        sample *= 2;
+      }
+    } catch (_) {
+      // A format only the plugin reads.
+    }
+    final upright = await FlutterImageCompress.compressWithFile(
+      file.path,
       minWidth: 1 << 15,
       minHeight: 1 << 15,
+      inSampleSize: sample,
       quality: 95,
       autoCorrectionAngle: true,
       keepExif: false,
       format: CompressFormat.jpeg,
     );
-    final size = await _decodeSize(upright);
-    final target = targetSize(size.width, size.height, screen);
-    // Pass 2: resize. The plugin divides both sides by max(1, min(width/minWidth, height/minHeight)),
-    // so giving both target sides (same ratio as the picture) lands on the target.
-    final shrunk = await FlutterImageCompress.compressWithList(
-      upright,
+    if (upright == null) throw const ImageProblem('讀不出這張圖片');
+    final size = await _sizeOf(await ui.ImmutableBuffer.fromUint8List(upright));
+    return _jpeg(upright, targetSize(size.width, size.height, screen));
+  }
+
+  /// Pass 2: resize. The plugin divides both sides by max(1, min(width/minWidth, height/minHeight)), so
+  /// giving both target sides (same ratio as the picture) lands on the target.
+  static Future<(Uint8List, ({int width, int height}))> _jpeg(Uint8List bytes, ({int width, int height}) target) async {
+    final out = await FlutterImageCompress.compressWithList(
+      bytes,
       minWidth: target.width,
       minHeight: target.height,
       quality: quality,
@@ -77,17 +234,37 @@ class ImageService {
       keepExif: false,
       format: CompressFormat.jpeg,
     );
-    final finalSize = await _decodeSize(shrunk);
-    final id = Store.newId();
-    final file = store.imageFile(id);
-    await file.parent.create(recursive: true);
-    await file.writeAsBytes(shrunk, flush: true);
-    await store.addImage(id);
-    return ImageRef(id, finalSize.width, finalSize.height);
+    return (out, await _sizeOf(await ui.ImmutableBuffer.fromUint8List(out)));
   }
 
-  static Future<({int width, int height})> _decodeSize(Uint8List bytes) async {
-    final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+  static Future<(Uint8List, ({int width, int height}))> _firstFrame(File file, ui.Size screen) async {
+    final codec = await ui.instantiateImageCodecFromBuffer(await ui.ImmutableBuffer.fromFilePath(file.path));
+    final frame = (await codec.getNextFrame()).image;
+    codec.dispose();
+    try {
+      final target = targetSize(frame.width, frame.height, screen);
+      final rect = ui.Rect.fromLTWH(0, 0, target.width.toDouble(), target.height.toDouble());
+      final recorder = ui.PictureRecorder();
+      // On white: a JPEG has no see-through parts, and they would turn black.
+      ui.Canvas(recorder)
+        ..drawRect(rect, ui.Paint()..color = const ui.Color(0xFFFFFFFF))
+        ..drawImageRect(frame, ui.Rect.fromLTWH(0, 0, frame.width.toDouble(), frame.height.toDouble()), rect,
+            ui.Paint()..filterQuality = ui.FilterQuality.medium);
+      final picture = recorder.endRecording();
+      final image = await picture.toImage(target.width, target.height);
+      picture.dispose();
+      try {
+        final png = (await image.toByteData(format: ui.ImageByteFormat.png))!;
+        return await _jpeg(png.buffer.asUint8List(), target);
+      } finally {
+        image.dispose();
+      }
+    } finally {
+      frame.dispose();
+    }
+  }
+
+  static Future<({int width, int height})> _sizeOf(ui.ImmutableBuffer buffer) async {
     final descriptor = await ui.ImageDescriptor.encoded(buffer);
     final size = (width: descriptor.width, height: descriptor.height);
     descriptor.dispose();

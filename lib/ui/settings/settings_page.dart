@@ -23,7 +23,7 @@ import 'text_pages.dart' show openLink;
 Future<void> saveUserName(WidgetRef ref, String name) async {
   final store = ref.read(storeProvider);
   await store.setSetting(Keys.userName, name);
-  await store.setSetting(SyncKeys.profileUpdatedAt, '${TimeRules.nowMs()}');
+  await store.setSetting(SyncKeys.userNameAt, '${TimeRules.nowMs()}');
   await ref.read(syncEngineProvider).syncNow();
 }
 
@@ -76,6 +76,30 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     }
   }
 
+  /// Turning it off brings everything back first; how much that is, is said before it starts.
+  Future<void> _setMedia(bool on) async {
+    final sync = ref.read(syncEngineProvider);
+    if (!on) {
+      final bytes = await sync.bytesToBringBack();
+      if (!mounted) return;
+      final ok = await confirmDialog(context,
+          message: '關閉前會先把全部圖片、GIF 與影片下載回手機，大約 ${sizeText(bytes)}。空間不足的話會取消，並清掉這次下載的檔案。要關閉嗎？',
+          confirm: '下載並關閉');
+      if (!ok || !mounted) return;
+    }
+    await _toggle(() async {
+      final int missing;
+      try {
+        missing = await sync.setMediaOn(on);
+      } on CloudError catch (e) {
+        if (on) rethrow;
+        throw SyncProblem('${e.message}。已經下載回來的會先留在手機上，再關一次會從中斷的地方繼續');
+      }
+      if (on) return null;
+      return missing == 0 ? '已關閉，圖片與影片都在手機上了' : '已關閉，圖片與影片都在手機上了，只有 $missing 個在雲端硬碟裡找不到';
+    }, working: on ? '正在上傳圖片與影片，請稍候，不要關閉 App' : '正在把圖片與影片下載回手機，請稍候，不要關閉 App');
+  }
+
   /// Checks left today, from the settings already watched here (so the line updates after a check).
   int? _checksLeft(Map<String, String?> raw) =>
       raw[CheckKeys.checksLeftDay] == '${TimeRules.today()}' ? int.tryParse(raw[CheckKeys.checksLeft] ?? '') : null;
@@ -122,21 +146,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       ),
       section('顯示'),
       Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-        child: Row(children: [
-          const Expanded(child: Text('週起始日')),
-          SegmentedButton<String>(
-            showSelectedIcon: false,
-            segments: const [
-              ButtonSegment(value: 'monday', label: Text('星期一')),
-              ButtonSegment(value: 'sunday', label: Text('星期日')),
-            ],
-            selected: {settings.weekStartsMonday ? 'monday' : 'sunday'},
-            onSelectionChanged: (v) => store.setSetting(Keys.weekStart, v.first),
-          ),
-        ]),
-      ),
-      Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           const Text('主題'),
@@ -161,7 +170,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ),
       SwitchListTile(
         title: const Text('筆記與雲端同步'),
-        subtitle: Text(signedIn && notesOn ? '存到你自己的 Google 雲端硬碟中只有本 App 能讀取的區域\n$lastLine' : '存到你自己的 Google 雲端硬碟中只有本 App 能讀取的區域'),
+        subtitle: Text('文字存到你自己的 Google 雲端硬碟中只有本 App 能讀取的區域${signedIn && notesOn ? '\n$lastLine' : ''}'),
         isThreeLine: signedIn && notesOn,
         value: notesOn,
         onChanged: _busy || syncState == SyncState.running ? null : (v) => _toggle(() async {
@@ -170,22 +179,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             }, working: v ? '正在同步筆記，請稍候，不要關閉 App' : null),
       ),
       SwitchListTile(
-        title: const Text('圖片與影片存到雲端'),
-        subtitle: const Text('存到你的雲端硬碟「全知筆記/圖片」「全知筆記/影片」資料夾，上傳成功並核對無誤後，'
-            '手機上的那一份 7 天沒看就自動刪掉。之後要看時再下載（需要網路），也是 7 天沒看就刪'),
+        title: const Text('圖片、GIF 與影片存到雲端'),
+        subtitle: Text('存到你的雲端硬碟「全知筆記」資料夾，上傳成功並核對無誤後，手機上的那一份 7 天沒看就自動刪掉，'
+            '之後要看時再下載（需要網路）${notesOn ? '' : '\n要先打開「筆記與雲端同步」'}'),
         isThreeLine: true,
         value: mediaOn,
-        onChanged: _busy || syncState == SyncState.running ? null : (v) => _toggle(() async {
-              final int missing;
-              try {
-                missing = await sync.setMediaOn(v);
-              } on CloudError catch (e) {
-                if (v) rethrow;
-                throw SyncProblem('${e.message}。已經下載回來的會先留在手機上，再關一次會從中斷的地方繼續');
-              }
-              if (v) return null;
-              return missing == 0 ? '已關閉，圖片與影片都在手機上了' : '已關閉，圖片與影片都在手機上了，只有 $missing 個在雲端硬碟裡找不到';
-            }, working: v ? '正在上傳圖片與影片，請稍候，不要關閉 App' : '正在把圖片與影片下載回手機，請稍候，不要關閉 App'),
+        onChanged: _busy || syncState == SyncState.running || !notesOn && !mediaOn ? null : (v) => _setMedia(v),
       ),
       if (mediaOn)
         SwitchListTile(
@@ -199,13 +198,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             if (!v) unawaited(sync.syncNow());
           },
         ),
-      if (mediaOn && !notesOn)
+      if (raw[SyncKeys.mediaLost] case final lost? when notesOn)
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-          child: Text('只開了「圖片與影片存到雲端」：筆記的文字沒有雲端備份，手機遺失時文字救不回來。建議也打開「筆記與雲端同步」。',
+          child: Text('有 $lost 個圖片或影片在雲端硬碟和這支手機都找不到。如果還有另一支手機有，打開它的 App 就會補上傳。',
               style: t.bodySmall!.copyWith(color: c.danger)),
         ),
-      if (notesOn || mediaOn)
+      if (notesOn)
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
           child: Align(
@@ -229,6 +228,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ),
         ),
+      section('手機空間'),
+      const _SpaceTile(),
       section('字體與版本'),
       ListTile(
         title: const Text('字體設定'),
@@ -291,4 +292,56 @@ class _VersionTile extends ConsumerWidget {
       trailing: newer ? TextButton(onPressed: () => openLink(context, UpdateLinks.website), child: const Text('下載')) : null,
     );
   }
+}
+
+/// How much of the phone the app takes, and clearing what can be downloaded again.
+class _SpaceTile extends ConsumerStatefulWidget {
+  const _SpaceTile();
+
+  @override
+  ConsumerState<_SpaceTile> createState() => _SpaceTileState();
+}
+
+class _SpaceTileState extends ConsumerState<_SpaceTile> {
+  late Future<({int own, int cached})> _bytes = ref.read(storeProvider).mediaBytes();
+  bool _busy = false;
+
+  Future<void> _clear() async {
+    setState(() => _busy = true);
+    String said;
+    try {
+      await ref.read(syncEngineProvider).clearCached();
+      said = '已清掉暫存，之後要看時再下載';
+    } on NotSignedIn {
+      said = '請先登入 Google 帳號：清掉之前要先確認雲端都有';
+    } on CloudError catch (e) {
+      said = '沒有清完：${e.message}';
+    } on SyncProblem catch (e) {
+      said = e.message;
+    } catch (_) {
+      said = '沒有成功，請稍後再試';
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _bytes = ref.read(storeProvider).mediaBytes();
+    });
+    toast(context, said, duration: const Duration(seconds: 4));
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder(
+        future: _bytes,
+        builder: (context, snap) {
+          final b = snap.data;
+          return ListTile(
+            title: Text(b == null ? '計算中…' : '圖片與影片共 ${sizeText(b.own + b.cached)}'),
+            subtitle: Text(b == null
+                ? ''
+                : '暫存 ${sizeText(b.cached)}：雲端也有，7 天沒看會自動刪\n只在手機上 ${sizeText(b.own)}：還沒上傳，或沒有開雲端'),
+            isThreeLine: true,
+            trailing: TextButton(onPressed: _busy || (b?.cached ?? 0) == 0 ? null : _clear, child: Text(_busy ? '清理中' : '清掉暫存')),
+          );
+        },
+      );
 }

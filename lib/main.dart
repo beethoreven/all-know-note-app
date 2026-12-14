@@ -41,11 +41,7 @@ Future<void> main() async {
   await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
   final support = await getApplicationSupportDirectory();
   final cache = await getApplicationCacheDirectory();
-  final store = Store(AppDb.open(),
-      imagesDir: Directory(p.join(support.path, 'images')),
-      videosDir: Directory(p.join(support.path, 'videos')),
-      cacheDir: Directory(p.join(cache.path, 'images')),
-      videoCacheDir: Directory(p.join(cache.path, 'videos')));
+  final store = Store(AppDb.open(), filesDir: support, cacheDir: cache);
   // The downloadable fonts aren't in the build: their source and licence statements come with the
   // font list, so they are read from the list on the phone whenever the licence page opens.
   LicenseRegistry.addLicense(() => fontLicenses(() => DailyCheckService.storedFonts(store)));

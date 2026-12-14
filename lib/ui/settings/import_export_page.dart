@@ -5,12 +5,12 @@ import 'package:file_picker/file_picker.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../../core/files.dart';
 import '../../core/log.dart';
 import '../../data/store.dart';
+import '../../domain/note.dart';
 import '../../services/auth_service.dart';
 import '../../services/cache_leftovers.dart';
 import '../../services/drive_store.dart';
@@ -93,36 +93,22 @@ Future<void> _importPicked(BuildContext context, WidgetRef ref, List<File> files
         await leftovers.removePicked(file.path);
         if (!many) service.update('正在匯入');
       },
-      onConflict: (file, days) async {
-        if (!context.mounted) return null;
-        return showDialog<ImportConflict>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('有些日子手機上已經有筆記'),
-            content: Text('${many ? '${p.basename(file.path)}：\n' : ''}'
-                '${days.length} 天手機上已經有另一篇筆記（例如 ${days.first.label}）。要怎麼處理？'),
-            actions: [
-              TextButton(onPressed: () => Navigator.pop(ctx), child: Text(many ? '略過這個檔案' : '取消匯入')),
-              TextButton(onPressed: () => Navigator.pop(ctx, ImportConflict.useImported), child: const Text('用匯入的取代')),
-              FilledButton(onPressed: () => Navigator.pop(ctx, ImportConflict.keepPhone), child: const Text('保留手機上的')),
-            ],
-          ),
-        );
-      },
     );
     // Not waited for: with cloud storage on, this pass uploads every imported image and video,
     // which can take hours. The import itself is done; the sync shows its own state.
     if (result.files > 0) unawaited(ref.read(syncEngineProvider).syncNow());
     if (!context.mounted) return;
-    final notes = '新增 ${result.added} 篇'
-        '${result.replaced > 0 ? '、取代 ${result.replaced} 篇' : ''}${result.kept > 0 ? '、保留手機上的 ${result.kept} 篇' : ''}';
-    if (!many) {
-      // One file: a line at the bottom, as before. Backing out of the question says nothing.
-      if (result.files == 1) {
-        toast(context, '匯入完成：$notes', duration: const Duration(seconds: 4));
-      } else if (result.skipped.single.reason != ImportSkipped.declined) {
-        toast(context, result.skipped.single.reason, duration: const Duration(seconds: 5));
-      }
+    final parts = [
+      '新增 ${result.added} 則',
+      if (result.updated > 0) '更新 ${result.updated} 則',
+      if (result.kept > 0) '手機上的比較新、沒有動的 ${result.kept} 則',
+    ].join('、');
+    if (!many && result.skipped.isEmpty && result.missing == 0) {
+      toast(context, '匯入完成：$parts', duration: const Duration(seconds: 4));
+      return;
+    }
+    if (!many && result.skipped.isNotEmpty) {
+      toast(context, result.skipped.single.reason, duration: const Duration(seconds: 5));
       return;
     }
     // The work is over: the page stops showing it as running while the summary is read.
@@ -133,7 +119,8 @@ Future<void> _importPicked(BuildContext context, WidgetRef ref, List<File> files
         title: Text(result.skipped.isEmpty ? '匯入完成' : '匯入完成，有檔案沒有匯入'),
         content: SingleChildScrollView(
           child: Text([
-            '匯入了 ${result.files} 個檔案${result.files > 0 ? '：$notes' : ''}。',
+            '匯入了 ${result.files} 個檔案${result.files > 0 ? '：$parts' : ''}。',
+            if (result.missing > 0) '有 ${result.missing} 個圖片或影片不在檔案裡，手機上也沒有。',
             if (result.skipped.isNotEmpty) ...[
               '',
               '沒有匯入的 ${result.skipped.length} 個檔案：',
@@ -166,7 +153,26 @@ class ImportExportPage extends ConsumerStatefulWidget {
 }
 
 class _ImportExportPageState extends ConsumerState<ImportExportPage> {
-  Future<void> _export() async {
+  /// Everything, or one notebook; always one file.
+  Future<void> _choose() async {
+    final books = ref.read(notebooksProvider).value ?? const <Notebook>[];
+    final i = await showChoices<int>(context,
+        title: '要匯出什麼？',
+        items: [-1, for (var i = 0; i < books.length; i++) i],
+        selected: -1,
+        label: (i) => i < 0 ? '全部筆記' : '${books[i].name}（${books[i].notes} 則）');
+    if (i == null || !mounted) return;
+    final book = i < 0 ? null : books[i];
+    final room = await ref.read(exportServiceProvider).roomNeeded(notebookId: book?.id);
+    if (!mounted) return;
+    final ok = await confirmDialog(context,
+        message: '要把${book == null ? '全部筆記' : '「${book.name}」'}匯出成一個檔嗎？\n\n製作時手機上大約需要 ${sizeText(room)} 的空間，'
+            '完成後會清掉。只在雲端的圖片與影片要先下載，請接上 Wi‑Fi。',
+        confirm: '匯出');
+    if (ok && mounted) await _export(book);
+  }
+
+  Future<void> _export(Notebook? book) async {
     if (!await ensureSignedIn(context, ref, _signInFirst) || !mounted) return;
     final service = ref.read(exportServiceProvider);
     if (!_begin(context, service, '正在匯出，請勿關閉 App')) return;
@@ -179,7 +185,7 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
     Directory? tmp;
     try {
       tmp = await _tmp();
-      final (:name, :missing) = await service.export(tmp);
+      final (:name, :missing) = await service.export(tmp, notebookId: book?.id, notebookName: book?.name);
       final lacks = missing == 0 ? '' : '有 $missing 個圖片或影片在雲端硬碟裡找不到，沒有放進這個檔案。';
       if (mounted) {
         await showDialog<void>(
@@ -218,10 +224,10 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
             child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
               Text('匯出', style: t.titleSmall),
               const SizedBox(height: 6),
-              Text('把手機上全部的筆記（含圖片、影片與使用者名稱）存成一個加密檔，放到你的 Google 雲端硬碟「全知筆記」資料夾。'
-                  '只有用同一個 Google 帳號才能匯入。', style: t.bodyMedium),
+              Text('把全部筆記，或其中一本記事本（含圖片、GIF 與影片），存成一個加密檔，放到你的 Google 雲端硬碟「全知筆記」資料夾。'
+                  '只有用同一個 Google 帳號才能匯入。垃圾桶裡的不會匯出。', style: t.bodyMedium),
               const SizedBox(height: 8),
-              FilledButton.icon(onPressed: busy ? null : _export, icon: const Icon(Icons.upload_rounded), label: const Text('匯出')),
+              FilledButton.icon(onPressed: busy ? null : _choose, icon: const Icon(Icons.upload_rounded), label: const Text('匯出')),
             ]),
           ),
           const SizedBox(height: 12),
@@ -230,7 +236,7 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
               Text('匯入', style: t.titleSmall),
               const SizedBox(height: 6),
               Text('選全知筆記的匯出檔（.akn），可以一次選好幾個。選檔畫面可以直接開雲端硬碟的「全知筆記」資料夾。'
-                  '同一篇筆記保留比較新的版本；手機上同一天已經有另一篇時，會問你要保留哪一篇。', style: t.bodyMedium),
+                  '同一則筆記保留比較新的版本。', style: t.bodyMedium),
               const SizedBox(height: 8),
               OutlinedButton.icon(onPressed: busy ? null : _import, icon: const Icon(Icons.download_rounded), label: const Text('匯入')),
             ]),

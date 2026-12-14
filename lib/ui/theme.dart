@@ -1,9 +1,9 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
-/// Colours. The accent is goose yellow (鵝黃). Yellow is too light to be text on a light background,
-/// so the light theme splits it:
-/// [accentFill] (yellow) behind dark [onAccent] text, and a deeper [accent] for text and icons.
+/// Colours. The accent is the turquoise of clear shallow water. It is too light to be text on a light
+/// background, so the light theme splits it: [accentFill] behind dark [onAccent] text, and a deeper
+/// [accent] for text and icons.
 @immutable
 class AppColors extends ThemeExtension<AppColors> {
   const AppColors({
@@ -18,48 +18,42 @@ class AppColors extends ThemeExtension<AppColors> {
     required this.accentFill,
     required this.onAccent,
     required this.accentSoft,
-    required this.todayBg,
-    required this.todayText,
-    required this.noteDot,
+    required this.star,
     required this.danger,
   });
 
   final Color bg, surface, surface2, border, text, text2, muted;
-  final Color accent, accentFill, onAccent, accentSoft, todayBg, todayText, noteDot, danger;
+  final Color accent, accentFill, onAccent, accentSoft, star, danger;
 
   static const light = AppColors(
-    bg: Color(0xFFFBF8F1),
+    bg: Color(0xFFF3FAFA),
     surface: Color(0xFFFFFFFF),
-    surface2: Color(0xFFF5EFDF),
-    border: Color(0xFFE6DCC4),
-    text: Color(0xFF2B2620),
-    text2: Color(0xFF5C5345),
-    muted: Color(0xFF6B6253),
-    accent: Color(0xFF8A6500),
-    accentFill: Color(0xFFF6D365),
-    onAccent: Color(0xFF332800),
-    accentSoft: Color(0xFFFCEFC4),
-    todayBg: Color(0xFFF6D365),
-    todayText: Color(0xFF332800),
-    noteDot: Color(0xFF2F6FDB),
+    surface2: Color(0xFFE6F4F3),
+    border: Color(0xFFCDE4E3),
+    text: Color(0xFF16302F),
+    text2: Color(0xFF3F5B5A),
+    muted: Color(0xFF557170),
+    accent: Color(0xFF0B757B),
+    accentFill: Color(0xFF45CFCB),
+    onAccent: Color(0xFF06302F),
+    accentSoft: Color(0xFFD3F3F1),
+    star: Color(0xFFD18F00),
     danger: Color(0xFFBC4339),
   );
 
   static const dark = AppColors(
-    bg: Color(0xFF17150F),
-    surface: Color(0xFF201D16),
-    surface2: Color(0xFF2B271D),
-    border: Color(0xFF3B3527),
-    text: Color(0xFFF1ECE0),
-    text2: Color(0xFFC4BBA8),
-    muted: Color(0xFF9D9481),
-    accent: Color(0xFFF6D365),
-    accentFill: Color(0xFFF6D365),
-    onAccent: Color(0xFF2E2400),
-    accentSoft: Color(0xFF3D3420),
-    todayBg: Color(0xFFF6D365),
-    todayText: Color(0xFF2E2400),
-    noteDot: Color(0xFF7FB0FF),
+    bg: Color(0xFF0E1615),
+    surface: Color(0xFF16201F),
+    surface2: Color(0xFF1F2C2B),
+    border: Color(0xFF2E403F),
+    text: Color(0xFFE6F2F1),
+    text2: Color(0xFFB3C7C6),
+    muted: Color(0xFF8CA3A2),
+    accent: Color(0xFF5FDAD5),
+    accentFill: Color(0xFF45CFCB),
+    onAccent: Color(0xFF06302F),
+    accentSoft: Color(0xFF1E3B3A),
+    star: Color(0xFFF2C14E),
     danger: Color(0xFFF59A92),
   );
 
@@ -70,7 +64,7 @@ class AppColors extends ThemeExtension<AppColors> {
   AppColors lerp(ThemeExtension<AppColors>? other, double t) => t < 0.5 ? this : (other as AppColors? ?? this);
 }
 
-/// The note "paper": off-white with black text in the light theme, dark grey with white
+/// The note "paper": nearly white with black text in the light theme, dark grey with white
 /// text in the dark theme. The default text colour is no colour attribute at all, so the same note
 /// reads correctly in either theme; picking the swatch that equals the default removes the attribute.
 @immutable
@@ -86,7 +80,7 @@ class Paper {
   /// Behind a picture that can't be shown.
   final Color placeholderBox;
 
-  static const light = Paper._(Color(0xFFFAF6EC), Color(0xFF000000), Color(0xFF8C8577), Color(0x14000000));
+  static const light = Paper._(Color(0xFFFBFDFD), Color(0xFF000000), Color(0xFF6A7C7B), Color(0x14000000));
   static const dark = Paper._(Color(0xFF2B2B2B), Color(0xFFFFFFFF), Color(0xFF9A9A9A), Color(0x1FFFFFFF));
 
   static Paper of(BuildContext context) => Theme.of(context).brightness == Brightness.dark ? dark : light;
@@ -186,6 +180,16 @@ ThemeData buildTheme(Brightness brightness) {
       hintStyle: s(14, 400, c.muted),
       labelStyle: s(14, 400, c.text2),
     ),
+    floatingActionButtonTheme: FloatingActionButtonThemeData(
+        backgroundColor: c.accentFill, foregroundColor: c.onAccent, shape: const CircleBorder()),
+    chipTheme: ChipThemeData(
+        backgroundColor: c.surface2,
+        selectedColor: c.accentSoft,
+        side: BorderSide(color: c.border),
+        labelStyle: s(13, 400, c.text),
+        checkmarkColor: c.accent,
+        iconTheme: IconThemeData(color: c.text2)),
+    bottomSheetTheme: BottomSheetThemeData(backgroundColor: c.surface),
     segmentedButtonTheme: SegmentedButtonThemeData(
       style: ButtonStyle(
         backgroundColor:

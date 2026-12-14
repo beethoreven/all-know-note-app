@@ -51,11 +51,22 @@ class _WelcomePageState extends ConsumerState<WelcomePage> {
     }
   }
 
-  Future<void> _setName() async {
+  Future<void> _setName() => _run(() async {
     final name = await askUserName(context);
     if (name == null) return;
     await saveUserName(ref, name);
-  }
+    if (!mounted) return;
+    final on = await confirmDialog(context,
+        message: '要打開雲端嗎？\n\n筆記會存到你自己的 Google 雲端硬碟，換手機也找得回來；圖片與影片上傳後，手機上只留最近 7 天看過的，不會把手機塞滿。\n\n之後也可以在「App 設定」打開。',
+        confirm: '打開',
+        cancel: '先不要');
+    if (!on || !mounted || !await ensureSignedIn(context, ref, '打開雲端需要登入 Google 帳號。要現在登入嗎？') || !mounted) return;
+    try {
+      await ref.read(syncEngineProvider).setNotesOn(true, media: true);
+    } on SyncProblem catch (e) {
+      if (mounted) toast(context, e.message, duration: const Duration(seconds: 5));
+    }
+  });
 
   Future<void> _import() => _run(() => importFlow(context, ref));
 
@@ -65,7 +76,7 @@ class _WelcomePageState extends ConsumerState<WelcomePage> {
         final store = ref.read(storeProvider);
         _setStep('正在從雲端取回筆記，請勿關閉 App');
         try {
-          await sync.setNotesOn(true);
+          await sync.setNotesOn(true, media: true);
           await sync.whenIdle();
         } on SyncProblem catch (e) {
           if (mounted) toast(context, e.message, duration: const Duration(seconds: 5));
@@ -76,7 +87,7 @@ class _WelcomePageState extends ConsumerState<WelcomePage> {
         AppLog.info('first_run.restore', {'state': sync.state.name, 'notes': notes, 'name': name != null});
         if (!mounted) return;
         if (name != null) {
-          toast(context, notes > 0 ? '已從雲端取回 $notes 篇筆記' : '已從雲端取回', duration: const Duration(seconds: 4));
+          toast(context, notes > 0 ? '已從雲端取回 $notes 則筆記' : '已從雲端取回', duration: const Duration(seconds: 4));
           return;
         }
         _setStep(null);
@@ -106,11 +117,11 @@ class _WelcomePageState extends ConsumerState<WelcomePage> {
               final step = _step ?? importStep;
               final busy = _running || step != null;
               return ListView(padding: const EdgeInsets.fromLTRB(24, 32, 24, 24), children: [
-                Icon(Icons.auto_stories_rounded, size: 56, color: c.accent),
+                Icon(Icons.menu_book_rounded, size: 56, color: c.accent),
                 const SizedBox(height: 12),
                 Text('全知筆記', style: weight(t.titleLarge!.copyWith(fontSize: 22), 600), textAlign: TextAlign.center),
                 const SizedBox(height: 12),
-                Text('先告訴我們你的名字，\n首頁會顯示成「你設定的名字」的筆記。', style: t.bodyMedium, textAlign: TextAlign.center),
+                Text('先告訴我們你的名字，\n首頁會顯示成「你設定的名字的筆記」。', style: t.bodyMedium, textAlign: TextAlign.center),
                 const SizedBox(height: 16),
                 FilledButton.icon(
                   onPressed: busy ? null : _setName,
@@ -134,7 +145,7 @@ class _WelcomePageState extends ConsumerState<WelcomePage> {
                 const SizedBox(height: 12),
                 AppCard(
                   child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                    Text('之前有開「筆記與雲端同步」的話，登入同一個 Google 帳號就能取回，並自動打開同步。', style: t.bodyMedium),
+                    Text('之前有開「筆記與雲端同步」的話，登入同一個 Google 帳號就能取回，並自動打開雲端同步。只會下載文字，圖片與影片要看時才下載。', style: t.bodyMedium),
                     const SizedBox(height: 8),
                     OutlinedButton.icon(
                       onPressed: busy ? null : _restore,

@@ -36,7 +36,8 @@ class Housekeeping {
 
   /// On starting the app, before anything is being written, picked or downloaded.
   Future<void> onStart() => Future.wait([
-        store.cleanupMedia(),
+        _quietly('trash', store.emptyOldTrash),
+        _quietly('media', store.cleanupMedia),
         fonts.cleanupPartials(),
         _leftovers.sweep(),
         _check(),
@@ -53,10 +54,20 @@ class Housekeeping {
     if (last != null && _now().difference(last).abs() < _interval) return;
     await Future.wait([
       _check(),
-      store.cleanupMedia(onlyOld: true),
+      _quietly('trash', store.emptyOldTrash),
+      _quietly('media', () => store.cleanupMedia(onlyOld: true)),
       fonts.cleanupPartials(olderThan: Timing.cacheKeep),
       _leftovers.sweep(olderThan: Timing.cacheKeep),
     ]);
+  }
+
+  /// One that fails leaves the others to theirs; it is tried again next time.
+  static Future<void> _quietly(String what, Future<void> Function() run) async {
+    try {
+      await run();
+    } catch (e) {
+      AppLog.warn('housekeeping.failed', {'what': what, 'type': e.runtimeType.toString()});
+    }
   }
 
   Future<void> _check() {

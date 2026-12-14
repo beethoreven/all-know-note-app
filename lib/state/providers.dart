@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/store.dart';
 import '../domain/note.dart';
+import '../domain/note_filter.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../services/daily_check.dart';
@@ -19,6 +20,7 @@ import '../services/housekeeping.dart';
 import '../services/image_service.dart';
 import '../services/network.dart';
 import '../services/sync_engine.dart';
+import '../services/text_order.dart';
 import '../services/video_service.dart';
 
 /// Replaced in main() with the real store; tests pass one on an in-memory database.
@@ -117,7 +119,6 @@ final exportServiceProvider = Provider<ExportService>((ref) {
     sync: ref.watch(syncEngineProvider),
     appVersion: () => ref.read(appVersionProvider),
     cloud: ({required interactive}) => GoogleDriveStore(auth, interactive: interactive),
-    api: ref.watch(apiClientProvider),
   );
 });
 
@@ -159,9 +160,6 @@ class AppSettings {
     return v == null || v.isEmpty ? null : v;
   }
 
-  /// Week starts on Monday unless set to Sunday.
-  bool get weekStartsMonday => raw[Keys.weekStart] != 'sunday';
-
   /// Follows the system unless the user picked one.
   ThemeMode get themeMode => switch (raw[Keys.theme]) {
         'light' => ThemeMode.light,
@@ -177,10 +175,26 @@ final settingsProvider =
 
 AppSettings settingsOf(WidgetRef ref) => ref.watch(settingsProvider).value ?? const AppSettings({});
 
-final monthNotesProvider = StreamProvider.family<List<Note>, (int, int)>(
-    (ref, key) => ref.watch(storeProvider).watchMonth(key.$1, key.$2));
+/// The order lists are shown in, kept on this phone.
+NoteSort sortOf(WidgetRef ref) => NoteSort.parse(settingsOf(ref).raw[Keys.sort]);
 
-final prefixNotesProvider =
-    StreamProvider.family<List<Note>, String>((ref, prefix) => ref.watch(storeProvider).watchPrefix(prefix));
+/// The notes of a list, in the chosen order.
+final notesProvider = StreamProvider.autoDispose.family<List<NoteSummary>, (NoteFilter, NoteSort)>((ref, key) {
+  final (filter, sort) = key;
+  final notes = ref.watch(storeProvider).watchNotes(filter, sort: sort);
+  return sort == NoteSort.title && !filter.trashed
+      ? notes.asyncMap((list) => TextOrder.sorted(list, (n) => n.heading))
+      : notes;
+});
 
-final allNotesProvider = StreamProvider<List<Note>>((ref) => ref.watch(storeProvider).watchAll());
+final notebooksProvider = StreamProvider<List<Notebook>>((ref) =>
+    ref.watch(storeProvider).watchNotebooks().asyncMap((all) async {
+      // The default one first, then by name.
+      final rest = await TextOrder.sorted([for (final b in all) if (!b.isDefault) b], (b) => b.name);
+      return [...all.where((b) => b.isDefault), ...rest];
+    }));
+
+final tagsProvider = StreamProvider<Map<String, int>>((ref) => ref.watch(storeProvider).watchTags());
+
+final noteProvider =
+    StreamProvider.autoDispose.family<Note?, String>((ref, id) => ref.watch(storeProvider).watchNote(id));

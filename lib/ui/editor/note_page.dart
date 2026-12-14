@@ -6,42 +6,48 @@ import 'package:flutter_quill/flutter_quill.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/constants.dart';
+import '../../core/log.dart';
 import '../../core/text.dart';
 import '../../core/time.dart';
 import '../../data/database.dart';
 import '../../data/store.dart';
-import '../../domain/note.dart';
 import '../../domain/font_catalog.dart';
-import '../../domain/mood.dart';
+import '../../domain/note.dart';
 import '../../domain/trim.dart';
-import '../../core/log.dart';
+import '../../services/image_service.dart';
 import '../../services/video_service.dart';
 import '../../state/providers.dart';
+import '../links.dart';
+import '../notes/note_list.dart';
+import '../notes/notebook_picker.dart';
+import '../notes/tags_page.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
-import '../widgets/mood.dart';
+import '../widgets/type_to_confirm.dart';
 import 'body_editor.dart';
+import 'media_source.dart';
 import 'toolbar.dart';
-import 'video_player_page.dart';
 import 'video_progress.dart';
 import 'video_trim_page.dart';
 
 /// Opens the note screen over everything, bottom bar included.
-/// [noteId] null → a new note for [day]; otherwise that note, for viewing.
-/// [resume] continues an unsaved draft found at start-up.
-Future<void> openNote(BuildContext context, {required Day day, String? noteId, DraftRow? resume}) =>
+/// [id] null → a new note in [notebookId] (the default one when that is null too); otherwise that note,
+/// for viewing. [resume] continues an unsaved draft found at start-up.
+Future<void> openNote(BuildContext context, {String? id, String? notebookId, DraftRow? resume}) =>
     Navigator.of(context, rootNavigator: true).push(MaterialPageRoute<void>(
       fullscreenDialog: true,
-      builder: (_) => NotePage(day: day, noteId: noteId, resume: resume),
+      builder: (_) => NotePage(id: id, notebookId: notebookId, resume: resume),
     ));
 
 enum _Mode { create, view, edit }
 
+/// Writing changes the title and the text. The notebook, star, tags and reminder of a saved note are
+/// changed while viewing it and count at once; they are no edit.
 class NotePage extends ConsumerStatefulWidget {
-  const NotePage({super.key, required this.day, this.noteId, this.resume});
+  const NotePage({super.key, this.id, this.notebookId, this.resume});
 
-  final Day day;
-  final String? noteId;
+  final String? id;
+  final String? notebookId;
   final DraftRow? resume;
 
   @override
@@ -55,11 +61,15 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
   final _scroll = ScrollController();
   QuillController? _body;
   Timer? _draftTimer;
+  StreamSubscription<Note?>? _watch;
 
   _Mode _mode = _Mode.create;
+
+  /// The note as stored, followed as it changes.
   Note? _saved;
-  late Day _day = widget.day;
-  Mood? _mood;
+
+  /// Where a new note goes.
+  String? _notebookId;
   bool _loading = true;
   bool _busy = false;
 
@@ -67,16 +77,17 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
   /// transaction deleted it would be offered again as "unsaved" next launch.
   bool _saving = false;
 
-  /// What the content was when editing started; "changed" compares against this.
+  /// What the content was when editing started, and which version that was; "changed" compares against
+  /// this.
   String _baseTitle = '';
   String _baseBody = NoteBody.empty;
-  late Day _baseDay = widget.day;
-  Mood? _baseMood;
+  String? _baseRev;
   String? _lastDraftSig;
+  late String _newKey = widget.resume?.key ?? Store.newDraftKey();
 
   bool get _editing => _mode != _Mode.view;
 
-  String get _draftKey => _mode == _Mode.edit ? Store.editDraftKey(_saved!.id) : Store.newDraftKey(_day);
+  String get _draftKey => _mode == _Mode.edit ? Store.editDraftKey(_saved!.id) : _newKey;
 
   @override
   void initState() {
@@ -89,6 +100,7 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _draftTimer?.cancel();
+    _watch?.cancel();
     _typing?.cancel();
     _body?.dispose();
     _title.dispose();
@@ -136,7 +148,7 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
     }
     if (missing.isNotEmpty && mounted) {
       AppLog.warn('font.not_installed', {'n': missing.length});
-      toast(context, '這篇用到未安裝的字體：${missing.join('、')}，先用預設字體顯示', duration: const Duration(seconds: 4));
+      toast(context, '這則筆記用到未安裝的字體：${missing.join('、')}，先用預設字體顯示', duration: const Duration(seconds: 4));
     }
   }
 
@@ -192,92 +204,100 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
     });
   }
 
+  // ── Opening ────────────────────────────────────────────────
+
   Future<void> _load() async {
     await _loadFonts();
     final resume = widget.resume;
-    final id = widget.noteId ?? resume?.noteId;
-    if (id != null) {
-      final note = await _store.byId(id);
-      if (!mounted) return;
-      if (note == null) {
-        Navigator.pop(context);
-        toast(context, '這篇筆記已經不存在了');
-        return;
-      }
-      _saved = note;
-      if (resume != null) {
-        _enter(_Mode.edit,
-            title: resume.title, body: resume.body, day: Day.parse(resume.day), mood: Mood.tryParse(resume.mood));
-      } else {
-        _enter(_Mode.view, title: note.title, body: note.body, day: note.day, mood: note.mood);
-      }
-    } else if (resume != null) {
-      _enter(_Mode.create,
-          title: resume.title, body: resume.body, day: Day.parse(resume.day), mood: Mood.tryParse(resume.mood));
-    } else {
-      _enter(_Mode.create, title: '', body: NoteBody.empty, day: widget.day, mood: null);
-      await _offerDraft(Store.newDraftKey(widget.day));
+    final id = widget.id ?? resume?.noteId;
+    final note = id == null ? null : await _store.byId(id);
+    if (!mounted) return;
+    if (note == null && resume == null && id != null) {
+      Navigator.pop(context);
+      toast(context, '這則筆記已經不存在了');
+      return;
     }
-    final body = _body;
-    if (body != null) await _prepareFonts(bodyOf(body));
+    _notebookId = note?.notebookId ?? resume?.notebookId ?? widget.notebookId ?? await _store.defaultNotebook();
+    if (!mounted) return;
+    if (note == null) {
+      // A draft of a note that was deleted for good meanwhile goes on as a new one.
+      _enter(_Mode.create, title: resume?.title ?? '', body: resume?.body ?? NoteBody.empty);
+    } else {
+      _saved = note;
+      _follow(note.id);
+      if (resume != null) {
+        _enter(_Mode.edit, title: resume.title, body: resume.body, baseRev: resume.baseRev);
+      } else {
+        _enter(_Mode.view, title: note.title, body: note.body);
+      }
+    }
+    await _prepareFonts(_bodyNow);
     if (mounted) setState(() => _loading = false);
   }
 
-  /// Switches mode and loads content. In create/edit the baseline is the saved note (or empty).
-  void _enter(_Mode mode, {required String title, required String body, required Day day, required Mood? mood}) {
+  /// Keeps up with the stored note: its star and so on, and while viewing also a text another phone sent.
+  void _follow(String id) {
+    _watch?.cancel();
+    _watch = _store.watchNote(id).listen((note) {
+      if (!mounted) return;
+      if (note == null) {
+        if (_mode != _Mode.view || _busy) return; // Saving brings it back.
+        Navigator.pop(context);
+        toast(context, '這則筆記已經刪除了');
+        return;
+      }
+      final newText = note.contentRev != _saved?.contentRev;
+      setState(() => _saved = note);
+      if (newText && _mode == _Mode.view && !_busy) _enter(_Mode.view, title: note.title, body: note.body);
+    });
+  }
+
+  /// Switches mode and loads content. In edit the baseline is the stored note.
+  void _enter(_Mode mode, {required String title, required String body, String? baseRev}) {
     _body?.dispose();
     _mode = mode;
-    _day = day;
-    _mood = mood;
     _title.text = title;
-    _body = controllerFor(body, readOnly: mode == _Mode.view);
+    _body = controllerFor(body,
+        readOnly: mode == _Mode.view,
+        onPictureDropped: () => toast(context, '貼上的圖片沒有加入，請用工具列的「加上圖片或 GIF」', duration: const Duration(seconds: 4)));
     _watchTyping(_body!);
-    _baseTitle = _saved?.title ?? '';
-    _baseBody = _saved?.body ?? NoteBody.empty;
-    _baseDay = _saved?.day ?? widget.day;
-    _baseMood = _saved?.mood;
+    _baseTitle = mode == _Mode.create ? '' : _saved!.title;
+    // As the editor writes it: a body from elsewhere may be the same text written another way.
+    _baseBody = mode == _Mode.create ? NoteBody.empty : _normal(_saved!.body);
+    _baseRev = mode == _Mode.create ? null : baseRev ?? _saved!.contentRev;
     _lastDraftSig = null;
     _draftTimer?.cancel();
     if (mode != _Mode.view) _draftTimer = Timer.periodic(Timing.draftSaveInterval, (_) => _writeDraft());
     if (mounted) setState(() {});
   }
 
-  /// Asks to continue an unsaved draft for this note, if there is one.
-  Future<void> _offerDraft(String key) async {
-    final draft = await _store.draft(key);
-    if (draft == null || !mounted) return;
-    final resume = await confirmDialog(context,
-        message: '要接著寫上次沒儲存的內容嗎？', confirm: '接著寫', cancel: '不要');
-    if (!mounted) return;
-    if (resume) {
-      _enter(_mode, title: draft.title, body: draft.body, day: Day.parse(draft.day), mood: Mood.tryParse(draft.mood));
-    } else {
-      await _store.deleteDraft(key);
-    }
+  static String _normal(String body) {
+    final c = controllerFor(body, readOnly: true);
+    final out = bodyOf(c);
+    c.dispose();
+    return out;
   }
 
   // ── State of the content ────────────────────────────────────
 
   String get _bodyNow => _body == null ? NoteBody.empty : bodyOf(_body!);
 
-  /// New note: anything written. Edit: anything different from the saved note.
+  /// New note: anything written. Edit: anything different from the stored one.
   bool get _hasUnsaved {
     if (!_editing || _body == null) return false;
-    if (_mode == _Mode.create) {
-      return TextRules.clean(_title.text).isNotEmpty || NoteBody.hasContent(_bodyNow) || _mood != null;
-    }
-    return _title.text != _baseTitle || _bodyNow != _baseBody || _day != _baseDay || _mood != _baseMood;
+    if (_mode == _Mode.create) return TextRules.clean(_title.text).isNotEmpty || NoteBody.hasContent(_bodyNow);
+    return _title.text != _baseTitle || _bodyNow != _baseBody;
   }
 
   Future<void> _writeDraft() async {
     if (!_editing || _body == null || _saving) return;
-    final key = _draftKey;
-    final body = _bodyNow;
-    final sig = '$_day|${_mood?.code}|${_title.text}|$body';
+    final key = _draftKey, body = _bodyNow;
+    final sig = '$_notebookId|${_title.text}|$body';
     if (sig == _lastDraftSig) return;
     _lastDraftSig = sig;
     if (_hasUnsaved) {
-      await _store.saveDraft(key: key, noteId: _saved?.id, day: _day, title: _title.text, body: body, mood: _mood);
+      await _store.saveDraft(
+          key: key, noteId: _saved?.id, notebookId: _notebookId!, title: _title.text, body: body, baseRev: _baseRev);
     } else {
       await _store.deleteDraft(key);
     }
@@ -285,28 +305,29 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
 
   // ── Buttons ─────────────────────────────────────────────────
 
+  void _syncSoon() => unawaited(ref.read(syncEngineProvider).syncNow());
+
   Future<void> _save() async {
     if (_busy) return;
-    if (TextRules.clean(_title.text).isEmpty) {
-      toast(context, '請輸入標題');
-      return;
-    }
     setState(() => _busy = true);
     _saving = true;
     try {
       final saved = await _store.save(
-        NoteInput(id: _saved?.id, day: _day, title: _title.text, body: _bodyNow, mood: _mood),
+        NoteInput(id: _saved?.id, notebookId: _notebookId!, title: _title.text, body: _bodyNow, baseRev: _baseRev),
         draftKey: _draftKey,
       );
       if (!mounted) return;
       _saved = saved;
-      _enter(_Mode.view, title: saved.title, body: saved.body, day: saved.day, mood: saved.mood);
+      _newKey = Store.newDraftKey();
+      _follow(saved.id);
+      _enter(_Mode.view, title: saved.title, body: saved.body);
       toast(context, '已儲存');
       // Upload right away when cloud backup is on (does nothing otherwise).
-      unawaited(ref.read(syncEngineProvider).syncNow());
+      _syncSoon();
     } on InputProblem catch (e) {
       if (mounted) toast(context, e.message);
-    } catch (_) {
+    } catch (e, st) {
+      AppLog.error('note.save_failed', e, st);
       // Any other failure (e.g. the database): say so; the writing stays on screen and in the draft.
       if (mounted) toast(context, '儲存沒有成功，請再試一次');
     } finally {
@@ -321,71 +342,182 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
   Future<void> _cancel() async {
     if (_hasUnsaved) {
       final discard = await confirmDialog(context,
-          message: _mode == _Mode.create ? '要放棄這篇還沒儲存的筆記嗎？' : '要放棄這次的修改嗎？', confirm: '放棄', cancel: '繼續寫');
+          message: _mode == _Mode.create ? '要放棄這則還沒儲存的筆記嗎？' : '要放棄這次的修改嗎？', confirm: '放棄', cancel: '繼續寫');
       if (!discard || !mounted) return;
     }
     _draftTimer?.cancel();
     await _store.deleteDraft(_draftKey);
     if (!mounted) return;
     if (_mode == _Mode.edit) {
-      _enter(_Mode.view, title: _saved!.title, body: _saved!.body, day: _saved!.day, mood: _saved!.mood);
-    } else {
-      Navigator.pop(context);
+      final saved = await _store.byId(_saved!.id);
+      if (!mounted) return;
+      if (saved != null) {
+        _saved = saved;
+        _enter(_Mode.view, title: saved.title, body: saved.body);
+        return;
+      }
     }
+    Navigator.pop(context);
   }
 
   Future<void> _startEdit() async {
     final saved = _saved!;
-    _enter(_Mode.edit, title: saved.title, body: saved.body, day: saved.day, mood: saved.mood);
-    await _offerDraft(Store.editDraftKey(saved.id));
+    _enter(_Mode.edit, title: saved.title, body: saved.body);
+    final draft = await _store.draft(_draftKey);
+    if (draft == null || !mounted) return;
+    final resume =
+        await confirmDialog(context, message: '要接著寫上次沒儲存的內容嗎？', confirm: '接著寫', cancel: '不要');
+    if (!mounted) return;
+    if (resume) {
+      _enter(_Mode.edit, title: draft.title, body: draft.body, baseRev: draft.baseRev);
+    } else {
+      await _store.deleteDraft(draft.key);
+    }
   }
 
   Future<void> _delete() async {
-    final first = await confirmDialog(context, message: '確定要刪除這篇筆記嗎？', confirm: '刪除', danger: true);
-    if (!first || !mounted) return;
-    final typed = await showDialog<bool>(context: context, builder: (_) => const _TypeToDeleteDialog());
-    if (typed != true || !mounted) return;
     final messenger = ScaffoldMessenger.of(context);
-    final sync = ref.read(syncEngineProvider);
-    await _store.delete(_saved!.id);
-    unawaited(sync.syncNow());
-    if (!mounted) return;
+    if (!await trashNotes(context, ref, [_saved!.id]) || !mounted) return;
     Navigator.pop(context);
-    messenger.showSnackBar(const SnackBar(content: Text('筆記已刪除')));
+    messenger.showSnackBar(const SnackBar(content: Text('筆記已放進垃圾桶')));
   }
 
-  Future<void> _changeDay(int year, int? month, int? day) async {
-    if (month == null || day == null) return;
-    final next = Day(year, month, day);
-    if (next == _day) return;
-    final other = await _store.noteOn(next);
-    if (!mounted) return;
-    if (other != null && other.id != _saved?.id) {
-      toast(context, '這天已經有筆記了');
-      return;
+  Future<void> _restore() async {
+    await _store.restoreNotes([_saved!.id]);
+    _syncSoon();
+    if (mounted) toast(context, '已還原');
+  }
+
+  Future<void> _pickNotebook() async {
+    final to = await pickNotebook(context, ref,
+        title: _mode == _Mode.create ? '存到哪一本？' : '搬到哪一本？', current: _saved?.notebookId ?? _notebookId);
+    if (to == null || !mounted) return;
+    setState(() => _notebookId = to.id);
+    if (_saved case final note?) {
+      await _store.moveNotes([note.id], to.id);
+      _syncSoon();
     }
-    setState(() => _day = next);
+  }
+
+  Future<void> _star() async {
+    await _store.starNote(_saved!.id, !_saved!.starred);
+    _syncSoon();
+  }
+
+  Future<void> _tags() async {
+    final tags = await pickTags(context, ref, _saved!);
+    if (tags == null) return;
+    try {
+      await _store.setTags(_saved!.id, tags);
+      _syncSoon();
+    } on InputProblem catch (e) {
+      if (mounted) toast(context, e.message);
+    }
+  }
+
+  // ── Putting things in ───────────────────────────────────────
+
+  Size get _screen {
+    final mq = MediaQuery.of(context);
+    return Size(mq.size.width * mq.devicePixelRatio, mq.size.height * mq.devicePixelRatio);
+  }
+
+  /// Puts an embed where the cursor was at [at].
+  void _insert(TextSelection at, String type, String data) {
+    final body = _body!;
+    final start = at.isValid ? at.start : body.document.length - 1;
+    final length = at.isValid ? at.end - at.start : 0;
+    body.replaceText(start, length, CustomBlockEmbed(type, data), TextSelection.collapsed(offset: start + 1));
+  }
+
+  void _addDivider() {
+    final body = _body;
+    if (body == null || _busy) return;
+    _insert(body.selection, NoteBody.dividerType, '');
+  }
+
+  Future<void> _addLink() async {
+    final body = _body;
+    if (body == null || _busy) return;
+    final link = QuillTextLink.prepare(body);
+    final at = body.selection;
+    String? address;
+    final typed = await askText(context,
+        title: link.link == null ? '加上連結' : '修改連結（清空就拿掉）',
+        initial: link.link ?? '',
+        hint: '網址，例如 https://example.com',
+        maxLength: 2000, submit: (text) async {
+      if (text.trim().isEmpty) return;
+      address = addressOf(text)?.toString();
+      if (address == null) throw const InputProblem('這不是可以打開的網址');
+    });
+    if (typed == null || !mounted) return;
+    body.updateSelection(at, ChangeSource.local);
+    if (address == null) {
+      body.formatSelection(const LinkAttribute(null));
+    } else if (link.text.trim().isEmpty || at.isCollapsed && link.link == null) {
+      // Nothing selected: the address itself becomes the text.
+      final start = at.isValid ? at.start : body.document.length - 1;
+      body.replaceText(start, 0, typed.trim(), TextSelection.collapsed(offset: start + typed.trim().length));
+      body.formatText(start, typed.trim().length, LinkAttribute(address));
+    } else {
+      QuillTextLink(link.text, address).submit(body);
+    }
   }
 
   Future<void> _addImage() async {
     final body = _body;
     if (body == null || _busy) return;
-    final mq = MediaQuery.of(context);
-    final screen = Size(mq.size.width * mq.devicePixelRatio, mq.size.height * mq.devicePixelRatio);
-    final at = body.selection;
+    final screen = _screen, at = body.selection;
+    final images = ref.read(imageServiceProvider);
     setState(() => _busy = true);
+    PickedPicture? picked;
     try {
-      final image = await ref.read(imageServiceProvider).pick(screen);
-      if (image == null || !mounted) return;
-      final start = at.isValid ? at.start : body.document.length - 1;
-      final length = at.isValid ? at.end - at.start : 0;
-      body.replaceText(start, length, CustomBlockEmbed(NoteBody.imageType, image.encode()),
-          TextSelection.collapsed(offset: start + 1));
-    } catch (_) {
+      picked = await images.pick();
+      if (picked == null || !mounted) return;
+      if (picked.moving) {
+        final ref = await images.addAnimation(picked, screen);
+        if (mounted) _insert(at, NoteBody.animationType, ref.encode());
+        return;
+      }
+      final full = await _askFull(picked);
+      if (full == null || !mounted) return;
+      final ref = await images.add(picked, screen, full: full);
+      if (mounted) _insert(at, NoteBody.imageType, ref.encode());
+    } on ImageProblem catch (e) {
+      if (mounted) toast(context, e.message, duration: const Duration(seconds: 4));
+    } catch (e, st) {
+      AppLog.error('image.add_failed', e, st);
       if (mounted) toast(context, '加入圖片沒有成功，請再試一次');
     } finally {
+      if (picked != null) await images.discard(picked);
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  /// 壓縮圖片 or 完整圖片? null when backed out.
+  Future<bool?> _askFull(PickedPicture p) {
+    return showModalBottomSheet<bool>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(
+            leading: const Icon(Icons.photo_size_select_small_rounded),
+            title: const Text('壓縮圖片'),
+            subtitle: const Text('只存縮小的版本，最省空間'),
+            onTap: () => Navigator.pop(ctx, false),
+          ),
+          ListTile(
+            enabled: p.canKeepOriginal,
+            leading: const Icon(Icons.photo_size_select_large_rounded),
+            title: Text('完整圖片（原檔 ${sizeText(p.bytes)}）'),
+            subtitle: Text(p.canKeepOriginal ? '筆記裡顯示縮小的，點開看原檔。原檔會保留拍攝地點等資訊' : '這個格式或大小不能保留原檔'),
+            onTap: () => Navigator.pop(ctx, true),
+          ),
+        ]),
+      ),
+    );
   }
 
   /// Adds a video from the photo library: one longer than the limit is trimmed first, then it is
@@ -393,9 +525,7 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
   Future<void> _addVideo() async {
     final body = _body;
     if (body == null || _busy) return;
-    final mq = MediaQuery.of(context);
-    final screen = Size(mq.size.width * mq.devicePixelRatio, mq.size.height * mq.devicePixelRatio);
-    final at = body.selection;
+    final screen = _screen, at = body.selection;
     final videos = ref.read(videoServiceProvider);
     if (videos.working) {
       // Started from a screen that has since been left; it is still being shrunk.
@@ -421,10 +551,7 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
         cancel: videos.cancel,
       );
       if (video == null || !mounted) return;
-      final start = at.isValid ? at.start : body.document.length - 1;
-      final length = at.isValid ? at.end - at.start : 0;
-      body.replaceText(start, length, CustomBlockEmbed(NoteBody.videoType, video.encode()),
-          TextSelection.collapsed(offset: start + 1));
+      _insert(at, NoteBody.videoType, video.encode());
     } on VideoProblem catch (e) {
       if (!mounted) return;
       toast(context, e.code == VideoProblem.busy ? '上一段影片還在處理，請稍後再試' : '加入影片沒有成功，請再試一次');
@@ -435,20 +562,10 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
     }
   }
 
-  /// Read on every build, so the body always asks the services that are current.
-  MediaSource get _media {
-    final sync = ref.read(syncEngineProvider);
-    return MediaSource(
-      image: sync.resolveImage,
-      video: sync.resolveVideo,
-      videoProgress: sync.videoProgress,
-      whyNot: (id) => sync.notHad[id],
-      playing: (id, on) => on ? sync.playing.add(id) : sync.playing.remove(id),
-      keepScreenOn: ref.read(videoServiceProvider).platform.keepScreenOn,
-    );
-  }
-
   // ── Layout ──────────────────────────────────────────────────
+
+  late final MediaSource _media = MediaSource.of(ref.read(syncEngineProvider),
+      keepScreenOn: (on) => ref.read(videoServiceProvider).platform.keepScreenOn(on));
 
   @override
   Widget build(BuildContext context) {
@@ -458,14 +575,10 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
-        // Back while saving (or adding an image or video): the buttons are disabled then, and so is this —
+        // Back while saving (or adding a picture or video): the buttons are disabled then, and so is this —
         // otherwise 「要放棄嗎？」 would appear over a save that is going to succeed anyway.
         if (didPop || _busy) return;
-        if (_editing) {
-          _cancel();
-        } else {
-          Navigator.pop(context);
-        }
+        _editing ? _cancel() : Navigator.pop(context);
       },
       child: Scaffold(
         backgroundColor: c.surface,
@@ -473,53 +586,32 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
           child: _loading || body == null
               ? const Center(child: CircularProgressIndicator())
               : Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                  _dateRow(context),
+                  _topRow(context),
                   if (_editing)
                     NoteToolbar(
                         controller: body,
                         onAddImage: _addImage,
                         onAddVideo: _addVideo,
+                        onAddDivider: _addDivider,
+                        onLink: _addLink,
                         fonts: _fontChoices,
                         onFontPicked: _onFontPicked),
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
                     child: _editing
-                        ? Row(children: [
-                            Expanded(
-                              child: TextField(
-                                controller: _title,
-                                maxLines: 1,
-                                maxLength: Limits.titleMaxChars,
-                                inputFormatters: [TextRules.blockControl],
-                                textInputAction: TextInputAction.next,
-                                onSubmitted: (_) => _focus.requestFocus(),
-                                style: weight(t.titleMedium!, 600),
-                                decoration: const InputDecoration(hintText: '標題', counterText: ''),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            MoodPicker(mood: _mood, onChanged: (m) => setState(() => _mood = m)),
-                          ])
-                        : Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 12),
-                            child: Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
-                              Expanded(
-                                child: Text(_title.text, style: weight(t.titleMedium!.copyWith(fontSize: 18), 600)),
-                              ),
-                              if (_mood != null) ...[
-                                const SizedBox(width: 8),
-                                Semantics(
-                                  label: '心情：${moodLabel(_mood)}',
-                                  excludeSemantics: true,
-                                  child: MoodTag(mood: _mood),
-                                ),
-                              ],
-                            ]),
-                          ),
+                        ? TextField(
+                            controller: _title,
+                            maxLines: 1,
+                            maxLength: Limits.titleMaxChars,
+                            inputFormatters: [TextRules.blockControl],
+                            textInputAction: TextInputAction.next,
+                            onSubmitted: (_) => _focus.requestFocus(),
+                            style: weight(t.titleMedium!, 600),
+                            decoration: const InputDecoration(hintText: '標題（可以不填）', counterText: ''),
+                          )
+                        : _heading(context),
                   ),
-                  Expanded(
-                    child: BodyEditor(controller: body, media: _media, focusNode: _focus, scroll: _scroll),
-                  ),
+                  Expanded(child: BodyEditor(controller: body, media: _media, focusNode: _focus, scroll: _scroll)),
                 ]),
         ),
         // In the bottom bar slot (not the body) so toasts float above the buttons instead of covering them.
@@ -528,97 +620,82 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
     );
   }
 
-  Widget _dateRow(BuildContext context) {
+  /// The notebook and, for a saved note that is being viewed, what can be changed without editing it.
+  Widget _topRow(BuildContext context) {
+    final c = context.colors;
+    final books = ref.watch(notebooksProvider).value ?? const <Notebook>[];
+    final id = _saved?.notebookId ?? _notebookId;
+    final name = (books.where((b) => b.id == id).firstOrNull ?? books.where((b) => b.isDefault).firstOrNull)?.name ?? '';
+    final note = _saved;
+    final view = _mode == _Mode.view && note != null && !note.trashed;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(8, 4, 4, 0),
+      child: Row(children: [
+        Expanded(
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: _busy || _mode == _Mode.edit || (note?.trashed ?? false) ? null : _pickNotebook,
+              icon: const Icon(Icons.book_outlined, size: 18),
+              label: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
+            ),
+          ),
+        ),
+        if (view) ...[
+          IconButton(
+              tooltip: note.starred ? '取消星號' : '加星號',
+              onPressed: _star,
+              icon: Icon(note.starred ? Icons.star_rounded : Icons.star_outline_rounded,
+                  color: note.starred ? c.star : c.text2)),
+          IconButton(tooltip: '標籤', onPressed: _tags, icon: Icon(Icons.label_outline_rounded, color: c.text2)),
+        ],
+      ]),
+    );
+  }
+
+  Widget _heading(BuildContext context) {
     final c = context.colors;
     final t = Theme.of(context).textTheme;
-    return Container(
-      color: c.surface,
-      padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
-      child: _mode == _Mode.edit
-          ? YearMonthDayPickers(
-              year: _day.year,
-              month: _day.month,
-              day: _day.day,
-              yearMin: Limits.yearMin,
-              yearMax: Limits.yearMax,
-              onChanged: _changeDay,
-            )
-          : Text(_day.label, textAlign: TextAlign.center, style: weight(t.titleSmall!.copyWith(color: c.text2), 500)),
-    );
+    final note = _saved!;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, spacing: 4, children: [
+      if (note.title.isNotEmpty) SelectableText(note.title, style: weight(t.titleMedium!.copyWith(fontSize: 18), 600)),
+      if (note.trashed)
+        Text('這則筆記在垃圾桶裡', style: t.bodySmall!.copyWith(color: c.danger))
+      else if (note.tags.isNotEmpty)
+        Wrap(spacing: 8, children: [
+          for (final tag in note.tags) Text('#$tag', style: t.bodySmall!.copyWith(color: c.accent)),
+        ]),
+      Text('建立 ${momentText(note.createdAt)}　修改 ${momentText(note.updatedAt)}',
+          style: t.labelSmall!.copyWith(color: c.muted)),
+    ]);
   }
 
   Widget _buttons(BuildContext context) {
     final c = context.colors;
+    Widget button(String text, VoidCallback? onPressed, {bool filled = false, bool danger = false}) => Expanded(
+        child: filled
+            ? FilledButton(onPressed: onPressed, child: Text(text))
+            : OutlinedButton(
+                style: danger
+                    ? OutlinedButton.styleFrom(foregroundColor: c.danger, side: BorderSide(color: c.danger))
+                    : null,
+                onPressed: onPressed,
+                child: Text(text)));
     final buttons = _editing
-        ? [
-            Expanded(child: OutlinedButton(onPressed: _busy ? null : _cancel, child: const Text('取消'))),
-            const SizedBox(width: 12),
-            Expanded(child: FilledButton(onPressed: _busy ? null : _save, child: const Text('儲存'))),
-          ]
+        ? [button('取消', _busy ? null : _cancel), button('儲存', _busy ? null : _save, filled: true)]
         : [
-            Expanded(child: OutlinedButton(onPressed: () => Navigator.pop(context), child: const Text('返回'))),
-            const SizedBox(width: 12),
-            Expanded(child: FilledButton(onPressed: _startEdit, child: const Text('編輯'))),
-            const SizedBox(width: 12),
-            Expanded(
-              child: OutlinedButton(
-                style: OutlinedButton.styleFrom(foregroundColor: c.danger, side: BorderSide(color: c.danger)),
-                onPressed: _delete,
-                child: const Text('刪除'),
-              ),
-            ),
+            button('返回', () => Navigator.pop(context)),
+            if (_saved!.trashed)
+              button('還原', _restore, filled: true)
+            else ...[
+              button('編輯', _startEdit, filled: true),
+              button('刪除', _delete, danger: true),
+            ],
           ];
     return Container(
       decoration: BoxDecoration(color: c.surface, border: Border(top: BorderSide(color: c.border))),
       padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
-      child: Row(children: buttons),
-    );
-  }
-}
-
-/// The second delete step: type 「刪除筆記」 to really delete.
-class _TypeToDeleteDialog extends StatefulWidget {
-  const _TypeToDeleteDialog();
-
-  static const phrase = '刪除筆記';
-
-  @override
-  State<_TypeToDeleteDialog> createState() => _TypeToDeleteDialogState();
-}
-
-class _TypeToDeleteDialogState extends State<_TypeToDeleteDialog> {
-  final _text = TextEditingController();
-
-  @override
-  void dispose() {
-    _text.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.colors;
-    final ok = _text.text.trim() == _TypeToDeleteDialog.phrase;
-    return AlertDialog(
-      content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-        const Text('刪除後無法復原。\n請輸入「${_TypeToDeleteDialog.phrase}」四個字確認。'),
-        const SizedBox(height: 12),
-        TextField(
-          controller: _text,
-          autofocus: true,
-          maxLines: 1,
-          onChanged: (_) => setState(() {}),
-          decoration: const InputDecoration(hintText: _TypeToDeleteDialog.phrase),
-        ),
-      ]),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
-        FilledButton(
-          style: FilledButton.styleFrom(backgroundColor: c.danger, foregroundColor: Colors.white),
-          onPressed: ok ? () => Navigator.pop(context, true) : null,
-          child: const Text('刪除'),
-        ),
-      ],
+      child: Row(spacing: 12, children: buttons),
     );
   }
 }

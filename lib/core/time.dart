@@ -1,5 +1,5 @@
-/// Dates: every date is a Gregorian calendar day in Taiwan time (Asia/Taipei),
-/// shown as 2026/11/10（二）. A note belongs to a day, not to a moment, so it stores no time zone.
+/// Days and moments. A day is a Gregorian calendar day in Taiwan time (Asia/Taipei), shown as
+/// 2026/11/10（二）.
 library;
 
 /// A calendar day without a time zone.
@@ -60,6 +60,13 @@ abstract final class TimeRules {
 
   /// Milliseconds since the epoch, UTC. Used for created/updated stamps.
   static int nowMs() => now().toUtc().millisecondsSinceEpoch;
+}
+
+/// A moment as this phone's clock shows it, 2026/12/14 09:05.
+String momentText(int ms) {
+  final t = DateTime.fromMillisecondsSinceEpoch(ms).toLocal();
+  String two(int v) => v.toString().padLeft(2, '0');
+  return '${t.year}/${two(t.month)}/${two(t.day)} ${two(t.hour)}:${two(t.minute)}';
 }
 
 /// A length as minutes and seconds, like 1:05 (videos).

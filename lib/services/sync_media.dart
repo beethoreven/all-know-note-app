@@ -34,34 +34,50 @@ extension SyncMedia on SyncEngine {
   Future<void> _endCached() async {
     try {
       final due = await store.dueCached();
-      if (due.isEmpty) return;
-      final cloud = _cloud(interactive: false);
-      final used = await store.mediaInUse();
-      var kept = 0;
-      await SyncEngine._together(due, _uploadsAtOnce, (f) async {
-        try {
-          final needless = !used.containsKey(f.id) || await _cloudCopy(cloud, f) != null;
-          // Looked at only now: asking took a while, and it may have been opened meanwhile.
-          if (playing.contains(f.id) || !await store.isDue(f)) return;
-          if (needless) {
-            await store.dropCached(f);
-          } else if (await store.takeFromCache(f, move: true)) {
-            await store.forgetMediaCloud(f.id);
-            kept++;
-          }
-        } on FileSystemException catch (e) {
-          // No room for it, or Android cleared the folder just now. It stays for a later pass.
-          AppLog.warn('sync.last_copy_stays_cached', {'type': e.runtimeType.toString()});
-        } on CloudError catch (e) {
-          if (e.kind == 'network') rethrow;
-          // The cloud had no answer about this one: the others needn't wait for it.
-          AppLog.warn('sync.one_not_ended', {'kind': e.kind});
-        }
-      });
-      AppLog.info('sync.cached_ended', {'n': due.length, 'last_copies': kept});
+      if (due.isNotEmpty) await _end(due, store.isDue);
     } catch (e) {
       AppLog.warn('sync.cached_not_ended', {'type': e.runtimeType.toString()});
     }
+  }
+
+  /// Clears every cached file now, however new, by the same rule. Throws when the cloud can't be asked.
+  Future<void> clearCached() async {
+    if (auth.user == null) throw const NotSignedIn();
+    if (!await _rightAccount()) throw const SyncProblem('目前登入的帳號跟雲端同步的帳號不同，請換回原本的帳號');
+    await _hold();
+    try {
+      await _end(await store.allCached(), (_) async => true);
+    } finally {
+      _release();
+    }
+  }
+
+  /// [still]: whether a file is to go, asked right before it does.
+  Future<void> _end(List<MediaFile> files, Future<bool> Function(MediaFile f) still) async {
+    final cloud = _cloud(interactive: false);
+    final used = await store.mediaInUse();
+    var kept = 0;
+    await SyncEngine._together(files, _uploadsAtOnce, (f) async {
+      try {
+        final needless = !used.containsKey(f.id) || await _cloudCopy(cloud, f) != null;
+        // Looked at only now: asking took a while, and it may have been opened meanwhile.
+        if (playing.contains(f.id) || !await still(f)) return;
+        if (needless) {
+          await store.dropCached(f);
+        } else if (await store.takeFromCache(f, move: true)) {
+          await store.forgetMediaCloud(f.id);
+          kept++;
+        }
+      } on FileSystemException catch (e) {
+        // No room for it, or Android cleared the folder just now. It stays for a later pass.
+        AppLog.warn('sync.last_copy_stays_cached', {'type': e.runtimeType.toString()});
+      } on CloudError catch (e) {
+        if (e.kind == 'network') rethrow;
+        // The cloud had no answer about this one: the others needn't wait for it.
+        AppLog.warn('sync.one_not_ended', {'kind': e.kind});
+      }
+    });
+    AppLog.info('sync.cached_ended', {'n': files.length, 'last_copies': kept});
   }
 
   // ── Uploading ──────────────────────────────────────────────

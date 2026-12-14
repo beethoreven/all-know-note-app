@@ -233,8 +233,9 @@ class VideoService {
     final wholeFromStart = startMs == null || startMs <= 0;
     final wholeToEnd = endMs == null || endMs >= video.durationMs;
     final goal = target(video.width, video.height, screen);
-    final id = Store.newId(), coverId = Store.newId();
-    final file = store.videoFile(id), cover = store.imageFile(coverId);
+    final stored = MediaFile(Store.newId(), MediaKind.video, 'mp4');
+    final storedCover = MediaFile(Store.newId(), MediaKind.image, 'jpg', cover: true);
+    final file = store.mediaFile(stored), cover = store.mediaFile(storedCover);
     // Under temporary names until both are complete: a half-written file at the real name would
     // be shown (and uploaded) as if it were whole.
     final filePart = File('${file.path}.part'), coverPart = File('${cover.path}.part');
@@ -255,24 +256,31 @@ class VideoService {
       await coverPart.writeAsBytes(first.bytes, flush: true);
       await coverPart.rename(cover.path);
       await filePart.rename(file.path);
-      await store.addImage(coverId);
-      await store.addVideo(id);
+      await store.addMedia(storedCover);
+      await store.addMedia(stored);
+      final bytes = await file.length();
       AppLog.info('video.added', {
         'source_s': video.durationMs ~/ 1000,
         'source_h': video.height,
         's': durationMs ~/ 1000,
         'h': first.height,
-        'kb': await file.length() ~/ 1024,
+        'kb': bytes ~/ 1024,
         'took_s': watch.elapsed.inSeconds,
       });
-      return VideoRef(id: id, coverId: coverId, width: first.width, height: first.height, durationMs: durationMs);
+      return VideoRef(
+          id: stored.id,
+          coverId: storedCover.id,
+          width: first.width,
+          height: first.height,
+          durationMs: durationMs,
+          bytes: bytes);
     } catch (e) {
       for (final f in [filePart, coverPart, file, cover]) {
         if (await f.exists()) await f.delete();
       }
       // The last steps record the two files; one may have been recorded before the other failed.
-      await store.deleteMediaRow(coverId);
-      await store.deleteMediaRow(id);
+      await store.deleteMediaRow(storedCover.id);
+      await store.deleteMediaRow(stored.id);
       if (e is! VideoCancelled) AppLog.warn('video.add_failed', {'reason': e is VideoProblem ? e.code : e.runtimeType.toString()});
       rethrow;
     }

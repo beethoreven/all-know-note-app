@@ -6,7 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/log.dart';
-import '../core/time.dart';
+import '../core/text.dart';
+import '../domain/note.dart';
 import '../services/daily_check.dart';
 import '../services/feedback_service.dart';
 import '../state/providers.dart';
@@ -122,17 +123,19 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
     if (!mounted) return;
     if (await _offerCrashFeedback() || !mounted) return;
     final store = ref.read(storeProvider);
-    final drafts = await store.drafts();
-    if (drafts.isEmpty || !mounted) return;
-    final latest = drafts.first;
-    final day = Day.parse(latest.day);
-    final resume = await confirmDialog(context,
-        message: '${day.label}有上次沒儲存的內容，要接著寫嗎？', confirm: '接著寫', cancel: '不要');
-    if (!mounted) return;
-    if (resume) {
-      await openNote(context, day: day, resume: latest);
-    } else {
-      await store.deleteDraft(latest.key);
+    // Several can be left when the app was closed more than once.
+    for (final draft in await store.drafts()) {
+      if (!mounted) return;
+      final start = draft.title.trim().isNotEmpty ? draft.title.trim() : NoteBody.plainText(draft.body).trim();
+      final name = start.isEmpty ? '' : '「${TextRules.take(start.replaceAll('\n', ' '), 20)}」';
+      final resume = await confirmDialog(context,
+          message: '上次有一則筆記$name沒有儲存，要接著寫嗎？', confirm: '接著寫', cancel: '不要');
+      if (!mounted) return;
+      if (!resume) {
+        await store.deleteDraft(draft.key);
+        continue;
+      }
+      await openNote(context, resume: draft);
     }
   }
 

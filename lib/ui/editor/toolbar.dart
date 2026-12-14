@@ -46,12 +46,18 @@ class NoteToolbar extends StatelessWidget {
       required this.controller,
       required this.onAddImage,
       required this.onAddVideo,
+      required this.onAddDivider,
+      required this.onLink,
       required this.fonts,
       required this.onFontPicked});
 
   final QuillController controller;
   final VoidCallback onAddImage;
   final VoidCallback onAddVideo;
+  final VoidCallback onAddDivider;
+
+  /// Asks for an address and puts it on the selection (or takes it off).
+  final VoidCallback onLink;
 
   /// The font menu: the built-in font first, then installed fonts, as (family, name).
   final List<(String, String)> fonts;
@@ -69,7 +75,52 @@ class NoteToolbar extends StatelessWidget {
     FontAttribute(null),
     BackgroundAttribute(null),
     ColorAttribute(null),
+    LinkAttribute(null),
   ];
+
+  /// What belongs to whole lines; 「預設」 clears these too.
+  static const List<Attribute<dynamic>> _blocks = [
+    HeaderAttribute(),
+    ListAttribute(null),
+    BlockQuoteAttribute(),
+    AlignAttribute(null),
+    IndentAttribute(),
+  ];
+
+  static const _headings = [null, Attribute.h1, Attribute.h2, Attribute.h3];
+
+  static String _headingName(Attribute? a) => switch (a?.value) { 1 => '大標題', 2 => '中標題', 3 => '小標題', _ => '一般文字' };
+
+  static const _alignments = [
+    (null, '靠左', Icons.format_align_left_rounded),
+    (Attribute.centerAlignment, '置中', Icons.format_align_center_rounded),
+    (Attribute.rightAlignment, '靠右', Icons.format_align_right_rounded),
+    (Attribute.justifyAlignment, '左右對齊', Icons.format_align_justify_rounded),
+  ];
+
+  /// Puts a line format on, or takes it off when the line has it.
+  void _toggleBlock(Attribute on) {
+    final has = controller.getSelectionStyle().attributes[on.key]?.value == on.value;
+    controller.formatSelection(has ? Attribute.clone(on, null) : on);
+  }
+
+  Future<void> _pickHeading(BuildContext context, Object? now) async {
+    final i = await showChoices<int>(context,
+        title: '標題大小',
+        items: const [0, 1, 2, 3],
+        selected: now is int ? now : 0,
+        label: (i) => _headingName(_headings[i]));
+    if (i != null) controller.formatSelection(_headings[i] ?? Attribute.header);
+  }
+
+  Future<void> _pickAlignment(BuildContext context, Object? now) async {
+    final i = await showChoices<int>(context,
+        title: '對齊',
+        items: const [0, 1, 2, 3],
+        selected: _alignments.indexWhere((a) => a.$1?.value == now).clamp(0, 3),
+        label: (i) => _alignments[i].$2);
+    if (i != null) controller.formatSelection(_alignments[i].$1 ?? Attribute.clone(Attribute.centerAlignment, null));
+  }
 
   void _toggle(Attribute on) {
     final active = controller.getSelectionStyle().attributes.containsKey(on.key);
@@ -79,6 +130,11 @@ class NoteToolbar extends StatelessWidget {
   void _resetFormats() {
     for (final a in _clearable) {
       controller.formatSelection(Attribute.clone(a, null));
+    }
+    for (final a in _blocks) {
+      if (controller.getSelectionStyle().attributes.containsKey(a.key)) {
+        controller.formatSelection(Attribute.clone(a, null));
+      }
     }
   }
 
@@ -143,7 +199,42 @@ class NoteToolbar extends StatelessWidget {
                 onTap: () => _pickTextColor(context, style[Attribute.color.key]?.value as String?),
               ),
               _divider(c),
-              _ToolButton(icon: Icons.image_outlined, label: '加上圖片', onTap: onAddImage),
+              _ToolButton(
+                  icon: Icons.title_rounded,
+                  label: '標題大小',
+                  active: on(Attribute.header),
+                  onTap: () => _pickHeading(context, style[Attribute.header.key]?.value)),
+              _ToolButton(
+                  icon: Icons.format_list_numbered_rounded,
+                  label: '編號清單',
+                  active: style[Attribute.list.key]?.value == Attribute.ol.value,
+                  onTap: () => _toggleBlock(Attribute.ol)),
+              _ToolButton(
+                  icon: Icons.format_list_bulleted_rounded,
+                  label: '項目清單',
+                  active: style[Attribute.list.key]?.value == Attribute.ul.value,
+                  onTap: () => _toggleBlock(Attribute.ul)),
+              _ToolButton(
+                  icon: Icons.format_quote_rounded,
+                  label: '引用',
+                  active: on(Attribute.blockQuote),
+                  onTap: () => _toggleBlock(Attribute.blockQuote)),
+              _ToolButton(
+                  icon: _alignments.firstWhere((a) => a.$1?.value == style[Attribute.align.key]?.value,
+                      orElse: () => _alignments.first).$3,
+                  label: '對齊',
+                  active: on(Attribute.align),
+                  onTap: () => _pickAlignment(context, style[Attribute.align.key]?.value)),
+              _ToolButton(
+                  icon: Icons.format_indent_increase_rounded, label: '增加縮排', onTap: () => controller.indentSelection(true)),
+              _ToolButton(
+                  icon: Icons.format_indent_decrease_rounded,
+                  label: '減少縮排',
+                  onTap: on(Attribute.indent) ? () => controller.indentSelection(false) : null),
+              _divider(c),
+              _ToolButton(icon: Icons.link_rounded, label: '連結', active: on(Attribute.link), onTap: onLink),
+              _ToolButton(icon: Icons.horizontal_rule_rounded, label: '分隔線', onTap: onAddDivider),
+              _ToolButton(icon: Icons.image_outlined, label: '加上圖片或 GIF', onTap: onAddImage),
               _ToolButton(icon: Icons.videocam_outlined, label: '加上影片', onTap: onAddVideo),
               _ToolButton(icon: Icons.format_clear_rounded, label: '預設', onTap: _resetFormats),
             ],
