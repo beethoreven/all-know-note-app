@@ -361,7 +361,9 @@ class ExportService {
       for (final f in NoteBody.media(body)) {
         if (await _bringIn(f, files)) {
           broughtIn.add(f);
-        } else if (await sync.onPhone(f) == null && (await store.mediaRow(f.id))?.cloudFileId == null) {
+        } else if (!await store.mediaFile(f).exists() &&
+            !await store.cachedFile(f).exists() &&
+            (await store.mediaRow(f.id))?.cloudFileId == null) {
           missing++;
         }
       }

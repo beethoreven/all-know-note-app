@@ -210,6 +210,15 @@ void main() {
         {for (final k in sampleFiles.keys) k.split('/').last});
   });
 
+  test('nor does one that two of the imported notes share', () async {
+    await b.sync.setNotesOn(true, media: true);
+    final body = bodyOf([picture(1)]);
+    await importTo(b, zipOf(b, 'p.zip', dataWith([note(5, '一', body: body), note(6, '二', body: body)]),
+        {'images/${uid(1)}.jpg': [1, 2, 3]}));
+    await b.sync.syncNow();
+    expect([for (final f in b.files) if (!f.endsWith('.zip')) f], isEmpty);
+  });
+
   test('a file that can\'t be put on the phone leaves no half file behind, and no note that lacks it', () async {
     // Something in its place: the copy arrives, but can't get its name.
     Directory('${b.store.mediaFile(shrunk(1)).path}/x').createSync(recursive: true);
