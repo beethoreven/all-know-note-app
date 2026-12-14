@@ -39,7 +39,7 @@ void main() {
 
   setUp(() {
     images = Directory.systemTemp.createTempSync('akn_check_');
-    store = Store(AppDb(NativeDatabase.memory()), imagesDir: images);
+    store = Store(AppDb(NativeDatabase.memory()), filesDir: images);
     left = 3;
     fontsAnswer = {'status': 'none'};
     latestAnswer = null;

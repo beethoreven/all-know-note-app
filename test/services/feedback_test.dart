@@ -19,7 +19,7 @@ void main() {
   test('the text of a crash goes along for 7 days, then it is deleted instead', () async {
     final dir = Directory.systemTemp.createTempSync('akn_feedback_');
     addTearDown(() => dir.deleteSync(recursive: true));
-    final store = Store(AppDb(NativeDatabase.memory()), imagesDir: Directory('${dir.path}/images'));
+    final store = Store(AppDb(NativeDatabase.memory()), filesDir: Directory('${dir.path}/images'));
     addTearDown(store.db.close);
     const channel = MethodChannel('tw.com.tutorarthur.allknownote/diagnostics');
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;

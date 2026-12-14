@@ -1,0 +1,128 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:all_know_note/domain/note.dart';
+import 'package:all_know_note/services/daily_check.dart';
+import 'package:all_know_note/services/font_manager.dart';
+import 'package:all_know_note/services/sync_engine.dart';
+import 'package:all_know_note/state/providers.dart';
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
+
+import '../services/fake_cloud.dart';
+import 'helpers.dart';
+
+void main() {
+  setUpUi();
+
+  Finder media() => find.widgetWithText(SwitchListTile, '圖片、GIF 與影片存到雲端');
+
+  appTest('turning a cloud switch on says it is syncing until the upload is done, then that it is done', (tester) async {
+    GoogleSignInPlatform.instance = FakeGoogle();
+    final cloud = FakeCloud();
+    final gate = Completer<void>();
+    cloud.beforeList = () => gate.future;
+    await pumpApp(tester, signedIn: true, overrides: [syncWith(cloud)]);
+    await openMenu(tester, 'App 設定');
+    expect(tester.widget<SwitchListTile>(media()).onChanged, isNull, reason: 'only once the notes are in the cloud');
+    await tap(tester, '筆記與雲端同步');
+    expect(find.text('正在同步筆記，請稍候，不要關閉 App'), findsOneWidget);
+    await tester.runAsync(() async {
+      gate.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await settle(tester);
+    expect(find.text('正在同步筆記，請稍候，不要關閉 App'), findsNothing);
+    expect(find.text('同步完成'), findsOneWidget);
+    expect(tester.widget<SwitchListTile>(media()).onChanged, isNotNull);
+  });
+
+  Future<void> turnMediaOff(WidgetTester tester, TwoMissing Function(TwoMissing e) set) async {
+    const video = VideoRef(id: 'v', coverId: 'c', width: 1, height: 1, durationMs: 1, bytes: 5 * 1024 * 1024);
+    await pumpApp(tester, signedIn: true, settings: {
+      SyncKeys.notes: '1',
+      SyncKeys.media: '1',
+    }, before: (s) => addNote(s, '影片', body: bodyOf([{NoteBody.videoType: video.encode()}])), overrides: [
+      syncEngineProvider.overrideWith((ref) => set(TwoMissing(
+          store: ref.watch(storeProvider), auth: ref.watch(authServiceProvider), cloud: ({required interactive}) => FakeCloud()))),
+    ]);
+    await openMenu(tester, 'App 設定');
+    await tap(tester, media());
+    expect(find.textContaining('大約 5.2 MB'), findsOneWidget, reason: 'says how much before it starts');
+    await tap(tester, '下載並關閉');
+  }
+
+  appTest('turning pictures off says what the cloud didn\'t have any more', (tester) async {
+    await turnMediaOff(tester, (e) => e);
+    expect(find.textContaining('只有 2 個在雲端硬碟裡找不到'), findsOneWidget);
+  });
+
+  appTest('turning it off says so, not what an earlier sync had failed of', (tester) async {
+    await turnMediaOff(
+        tester,
+        (e) => e
+          ..missing = 0
+          ..state = SyncState.error
+          ..lastError = '無法連上 Google 雲端硬碟，請確認網路後再試');
+    expect(find.text('已關閉，圖片與影片都在手機上了'), findsOneWidget);
+    expect(find.textContaining('無法連上'), findsNothing);
+  });
+
+  for (final on in [true, false]) {
+    appTest('signing out ${on ? 'says what becomes of the files in the cloud' : 'with nothing in the cloud just asks'}',
+        (tester) async {
+      await pumpApp(tester, signedIn: true, settings: {if (on) SyncKeys.media: '1'});
+      await tap(tester, find.byType(CircleAvatar));
+      await tap(tester, '登出');
+      expect(find.textContaining('要登出嗎？手機上的筆記會保留。'), findsOneWidget);
+      expect(find.textContaining('要再登入才能下載來看'), on ? findsOneWidget : findsNothing);
+      await tap(tester, '取消');
+    });
+  }
+
+  appTest('字體設定 shows each font\'s source and licence statement on its row, installed or not', (tester) async {
+    // The statement the CNS11643 font site asks products to show for its fonts.
+    const source = '來源：數位發展部，CNS11643中文標準交換碼全字庫網站，https://www.cns11643.gov.tw';
+    const notice = 'Copyright 2021 The Example Project Authors\nSIL Open Font License 1.1';
+    final fonts = Directory('${dir.path}/fonts')..createSync();
+    File('${fonts.path}/2.otf').writeAsBytesSync([0]); // font 2 is installed
+    final store = await pumpApp(tester, overrides: [fontManagerProvider.overrideWithValue(FontManager(fonts))]);
+    await tester.runAsync(() => store.setSetting(
+        CheckKeys.fonts,
+        jsonEncode({
+          'version': '20261124000000',
+          'content': {
+            'fonts': [
+              {'id': 1, 'name': '全字庫正楷體', 'sort': 1, 'licensed': true, 'attribution': source, 'font_bytes': 59056348, 'download_bytes': 41589465},
+              {'id': 2, 'name': '已安裝的字體', 'sort': 2, 'licensed': true, 'attribution': notice, 'font_bytes': 12000000},
+              {'id': 3, 'name': '沒有說明的字體', 'sort': 3, 'licensed': false, 'font_bytes': 9000000, 'download_bytes': 6000000},
+            ],
+          },
+        })));
+    await tester.tap(find.byTooltip('更多'));
+    await settle(tester);
+    await tester.tap(find.text('App 設定'));
+    await settle(tester);
+    await tester.dragUntilVisible(find.text('字體設定'), find.byType(ListView).last, const Offset(0, -200));
+    await settle(tester);
+    await tester.tap(find.text('字體設定'));
+    await settle(tester);
+
+    expect(find.text('已安裝字體（2）'), findsOneWidget);
+    expect(find.text('未安裝字體（2）'), findsOneWidget);
+    expect(find.text(source), findsOneWidget, reason: 'shown before installing, where the font is offered');
+    expect(find.text(notice), findsOneWidget, reason: 'and kept on the row once installed');
+    // A font without a statement gets no empty line: only the two statements are on the page.
+    expect(find.textContaining('來源'), findsOneWidget);
+    expect(find.textContaining('Copyright'), findsOneWidget);
+    // The rest of each row is as before.
+    expect(find.text('有授權'), findsNWidgets(2));
+    expect(find.text('未確認授權'), findsOneWidget);
+    expect(find.byTooltip('安裝字體'), findsNWidgets(2));
+    expect(find.byTooltip('刪除字體'), findsOneWidget);
+  });
+
+}

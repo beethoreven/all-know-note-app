@@ -1,9 +1,14 @@
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/note.dart';
 import '../../services/sync_engine.dart';
+import '../../state/providers.dart';
+
+final mediaSourceProvider = Provider<MediaSource>((ref) => MediaSource.of(ref.watch(syncEngineProvider),
+    keepScreenOn: (on) => ref.read(videoServiceProvider).platform.keepScreenOn(on)));
 
 /// Where the note body gets its files.
 class MediaSource {

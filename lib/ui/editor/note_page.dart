@@ -564,8 +564,7 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
 
   // ── Layout ──────────────────────────────────────────────────
 
-  late final MediaSource _media = MediaSource.of(ref.read(syncEngineProvider),
-      keepScreenOn: (on) => ref.read(videoServiceProvider).platform.keepScreenOn(on));
+  late final MediaSource _media = ref.read(mediaSourceProvider);
 
   @override
   Widget build(BuildContext context) {

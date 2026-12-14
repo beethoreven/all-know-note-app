@@ -24,7 +24,7 @@ void main() {
   setUp(() {
     dir = Directory.systemTemp.createTempSync('akn_video_');
     store = Store(AppDb(NativeDatabase.memory()),
-        imagesDir: Directory('${dir.path}/images'), videosDir: Directory('${dir.path}/videos'));
+        filesDir: Directory('${dir.path}/files'), cacheDir: Directory('${dir.path}/cache'));
     phone = FakeVideoPlatform()..picked = picked;
     videos = VideoService(store, platform: phone);
   });
@@ -34,24 +34,26 @@ void main() {
     dir.deleteSync(recursive: true);
   });
 
-  List<String> names(Directory d) =>
-      d.existsSync() ? (d.listSync().map((e) => e.uri.pathSegments.last).toList()..sort()) : [];
+  List<String> names(MediaKind kind) {
+    final d = Directory('${dir.path}/files/${kind.folder}');
+    return d.existsSync() ? (d.listSync().map((e) => e.uri.pathSegments.last).toList()..sort()) : [];
+  }
 
   test('a video is stored shrunk, with its first frame as a cover image', () async {
     final progress = <int>[];
     final ref = await videos.add(picked, screen, onProgress: progress.add);
-    expect((ref.width, ref.height, ref.durationMs), (1080, 608, 83000));
+    expect((ref.width, ref.height, ref.durationMs, ref.bytes), (1080, 608, 83000, FakeVideoPlatform.videoBytes.length));
     expect(progress, [40, 100]);
     // Asked for the size an image would get on this screen, the whole video.
     expect((phone.source, phone.height, phone.startMs, phone.endMs), ('content://picker/1', 608, null, null));
     expect(phone.bitrate, closeTo(1970000, 20000));
 
-    expect(await store.videoFile(ref.id).readAsBytes(), FakeVideoPlatform.videoBytes);
-    expect(await store.imageFile(ref.coverId).readAsBytes(), FakeVideoPlatform.frameBytes);
-    expect(names(store.videosDir), ['${ref.id}.mp4'], reason: 'no temporary file left');
-    expect(names(store.imagesDir), ['${ref.coverId}.jpg']);
-    expect(MediaKind.of((await store.mediaRow(ref.id))!.kind), MediaKind.video);
-    expect(MediaKind.of((await store.mediaRow(ref.coverId))!.kind), MediaKind.image);
+    expect(await store.mediaFile(ref.file).readAsBytes(), FakeVideoPlatform.videoBytes);
+    expect(await store.mediaFile(MediaFile(ref.coverId, MediaKind.image, 'jpg')).readAsBytes(), FakeVideoPlatform.frameBytes);
+    expect(names(MediaKind.video), ['${ref.id}.mp4'], reason: 'no temporary file left');
+    expect(names(MediaKind.image), ['${ref.coverId}.jpg']);
+    expect(MediaKind.tryParse((await store.mediaRow(ref.id))!.kind), MediaKind.video);
+    expect(MediaKind.tryParse((await store.mediaRow(ref.coverId))!.kind), MediaKind.image);
   });
 
   test('a chosen part is passed on; choosing everything is the same as not trimming', () async {
@@ -66,16 +68,16 @@ void main() {
   test('when shrinking fails nothing is left behind', () async {
     phone.failWith = const VideoProblem('ERROR_CODE_DECODING_FORMAT_UNSUPPORTED');
     await expectLater(videos.add(picked, screen), throwsA(isA<VideoProblem>()));
-    expect(names(store.videosDir), isEmpty);
-    expect(names(store.imagesDir), isEmpty);
+    expect(names(MediaKind.video), isEmpty);
+    expect(names(MediaKind.image), isEmpty);
     expect(await store.mediaRows(), isEmpty);
   });
 
   test('when the cover can\'t be read the video isn\'t kept either', () async {
     phone.failFrames = true;
     await expectLater(videos.add(picked, screen), throwsA(isA<VideoProblem>()));
-    expect(names(store.videosDir), isEmpty);
-    expect(names(store.imagesDir), isEmpty);
+    expect(names(MediaKind.video), isEmpty);
+    expect(names(MediaKind.image), isEmpty);
     expect(await store.mediaRows(), isEmpty);
   });
 
@@ -86,10 +88,10 @@ void main() {
     expect(videos.working, isTrue);
     await expectLater(videos.add(picked, screen),
         throwsA(isA<VideoProblem>().having((e) => e.code, 'code', VideoProblem.busy)));
-    expect(names(store.videosDir), hasLength(1), reason: 'the first one is untouched');
+    expect(names(MediaKind.video), hasLength(1), reason: 'the first one is untouched');
     phone.hold!.complete();
     final ref = await first;
-    expect(await store.videoFile(ref.id).exists(), isTrue);
+    expect(await store.mediaFile(ref.file).exists(), isTrue);
     expect(videos.working, isFalse);
     // And the next one goes through.
     phone.hold = null;
@@ -101,11 +103,11 @@ void main() {
     final work = videos.add(picked, screen);
     final failed = expectLater(work, throwsA(isA<VideoCancelled>()));
     await Future<void>.delayed(const Duration(milliseconds: 20));
-    expect(names(store.videosDir), hasLength(1), reason: 'being written under a temporary name');
-    expect(names(store.videosDir).single, endsWith('.part'));
+    expect(names(MediaKind.video), hasLength(1), reason: 'being written under a temporary name');
+    expect(names(MediaKind.video).single, endsWith('.part'));
     await videos.cancel();
     await failed;
-    expect(names(store.videosDir), isEmpty);
+    expect(names(MediaKind.video), isEmpty);
     expect(await store.mediaRows(), isEmpty);
   });
 }

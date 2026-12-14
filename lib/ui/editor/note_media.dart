@@ -92,7 +92,11 @@ class _NoteImageState extends State<NoteImage> {
               unawaited(_retryAfter(file));
               return box('載入中…');
             }
-            return box('無法顯示這張圖片\n（點一下重試）', onTap: () => _retryAfter(file));
+            return box('無法顯示這張圖片\n（點一下重試）', onTap: () {
+              // A broken cover says nothing about the video or GIF behind it.
+              if (widget.file.cover) unawaited(Future.value(widget.onTap?.call(null)));
+              unawaited(_retryAfter(file));
+            });
           }),
         );
       },

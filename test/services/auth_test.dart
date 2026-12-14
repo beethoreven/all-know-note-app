@@ -243,7 +243,7 @@ void main() {
   test('重開測試（App 真正用的儲存：資料庫的設定表）：新的 AuthService 直接是登入狀態，不呼叫自動登入', () async {
     final db = AppDb(NativeDatabase.memory());
     addTearDown(db.close);
-    final store = Store(db, imagesDir: Directory.systemTemp);
+    final store = Store(db, filesDir: Directory.systemTemp);
     final storeStorage = StoreAuthStorage(store);
     await storeStorage.write(
       'auth_user',

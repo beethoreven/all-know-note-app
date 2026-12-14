@@ -5,6 +5,7 @@ import 'package:all_know_note/core/time.dart';
 import 'package:all_know_note/data/database.dart';
 import 'package:all_know_note/data/store.dart';
 import 'package:all_know_note/domain/note.dart';
+import 'package:all_know_note/domain/note_filter.dart';
 import 'package:all_know_note/services/cache_leftovers.dart';
 import 'package:all_know_note/services/diagnostics.dart';
 import 'package:all_know_note/services/font_manager.dart';
@@ -22,10 +23,7 @@ void main() {
     dir = Directory.systemTemp.createTempSync('akn_housekeeping_');
     // Laid out as on the phone (main.dart).
     store = Store(AppDb(NativeDatabase.memory()),
-        imagesDir: Directory('${dir.path}/files/images'),
-        videosDir: Directory('${dir.path}/files/videos'),
-        cacheDir: Directory('${dir.path}/cache/images'),
-        videoCacheDir: Directory('${dir.path}/cache/videos'));
+        filesDir: Directory('${dir.path}/files'), cacheDir: Directory('${dir.path}/cache'));
   });
 
   tearDown(() async {
@@ -60,7 +58,7 @@ void main() {
 
   Future<String> noteWith(String id) async {
     await store.save(NoteInput(
-        day: const Day(2026, 11, 11),
+        notebookId: await store.defaultNotebook(),
         title: '圖',
         body: '[{"insert":{"${NoteBody.imageType}":"{\\"id\\":\\"$id\\",\\"w\\":1,\\"h\\":1}"}},{"insert":"\\n"}]'));
     return id;
@@ -69,14 +67,15 @@ void main() {
   const hour = Duration(hours: 1), day = Duration(days: 1);
 
   test('a start clears what earlier runs left, and keeps what is in use or recent', () async {
-    final id = await noteWith('used');
-    expect(NoteBody.imageIds((await store.noteOn(const Day(2026, 11, 11)))!.body), {id});
+    await noteWith('used');
     put('cache/images/unused.jpg', hour);
     put('cache/images/used2.jpg.0e9d5f7e-1111-2222-3333-444455556666.part', day);
     put('cache/videos/unused.mp4', hour);
     put('cache/file_picker/0e9d5f7e-1111-2222-3333-444455556666/old.akn', hour);
     put('cache/akn_transfer/x/export.zip', hour);
     put('files/images/unused.jpg', hour);
+    put('files/originals/unused.png', hour);
+    put('files/animations/unused.webp', hour);
     put('files/videos/unused.mp4.part', day);
     put('files/fonts/3.otf.part', hour);
     put('no_backup/native_crash.txt', day * 8);
@@ -133,6 +132,8 @@ void main() {
       'cache/images/unused.jpg',
       'cache/images/a.jpg.$uuid.part',
       'cache/videos/unused.mp4',
+      'cache/originals/unused.heic',
+      'cache/animations/unused.gif',
       'cache/$uuid/IMG_0001.jpg',
       'cache/file_picker/$uuid/a.akn',
       'cache/akn_transfer/$uuid/import.zip',
@@ -155,6 +156,27 @@ void main() {
     ];
     await create().onReturn();
     expect(left(), kept..sort());
+  });
+
+  test('a start and a return empty the trash of what was there for 30 days', () async {
+    Future<void> trashed(String id, Duration ago) async {
+      TimeRules.now = () => DateTime.now().subtract(ago);
+      final n = await store.save(NoteInput(notebookId: await store.defaultNotebook(), title: id, body: NoteBody.empty));
+      await store.trashNotes([n.id]);
+      TimeRules.now = DateTime.now;
+    }
+
+    addTearDown(() => TimeRules.now = DateTime.now);
+    Future<List<String>> inTrash() async =>
+        [for (final n in await store.watchNotes(const NoteFilter(trashed: true)).first) n.heading];
+    await trashed('剛丟的', day * 29);
+    await trashed('到期的', day * 31);
+    final housekeeping = create(interval: Duration.zero);
+    await housekeeping.onStart();
+    expect(await inTrash(), ['剛丟的']);
+    await trashed('又到期的', day * 31);
+    await housekeeping.onReturn();
+    expect(await inTrash(), ['剛丟的']);
   });
 
   // The privacy policy promises the 7 days, and the app may go without a start for weeks.
