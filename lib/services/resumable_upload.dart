@@ -53,7 +53,7 @@ class ResumableUpload {
   static Future<void> _pause(int failures) =>
       Future<void>.delayed(Duration(seconds: failures > 5 ? 30 : 1 << (failures - 1)));
 
-  /// Returns Drive's description of the new file.
+  /// Returns Drive's description of the new file; empty when that got lost, with the file all there.
   Future<Map<String, Object?>> send(File file,
       {required Map<String, Object?> metadata,
       required String mime,
@@ -209,7 +209,14 @@ class _Reply {
   final String? location, range;
   final String text;
 
-  Map<String, Object?> get json => (jsonDecode(text) as Map).cast<String, Object?>();
+  Map<String, Object?> get json {
+    try {
+      if (jsonDecode(text) case final Map<dynamic, dynamic> m) return m.cast<String, Object?>();
+    } on FormatException {
+      // Nothing, or cut off.
+    }
+    return const {};
+  }
 
   /// Drive's word for what went wrong.
   String? get reason {

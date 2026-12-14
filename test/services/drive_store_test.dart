@@ -57,6 +57,15 @@ void main() {
       asked.add(request);
       if (request.method == 'PATCH') changes.add(jsonDecode(await utf8.decodeStream(request)));
       final response = request.response..headers.contentType = ContentType.json;
+      if (request.uri.path == '/upload/drive/v3/files') {
+        response.headers.set(HttpHeaders.locationHeader, 'https://www.googleapis.com/session');
+        return response.close();
+      }
+      if (request.uri.path == '/session') {
+        // It has everything, but what it says about the file gets lost.
+        await request.drain<void>();
+        return response.close();
+      }
       if (request.uri.path == '/drive/v3/files') {
         // Every file of that name, whatever the question says about the trash.
         final name = RegExp(r"name = '([^']*)'").firstMatch(request.uri.queryParameters['q']!)!.group(1);
@@ -143,6 +152,14 @@ void main() {
       {'trashed': false, 'appProperties': {'akn_cleared': null}},
     ]);
     await local(() => drive.setTrashed('never-there', true));
+  });
+
+  test('a large file that arrived without the answer arriving is found, not sent again', () async {
+    final dir = Directory.systemTemp.createTempSync('akn_drive_');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final file = File('${dir.path}/a.jpg')..writeAsBytesSync(List.filled(6 * 1024 * 1024, 7));
+    expect((await local(() => drive.upload('folder', 'a.jpg', file, 'image/jpeg'))).id, 'kept');
+    expect([for (final r in asked) r.method], ['POST', 'PUT', 'GET']);
   });
 
   test('an unreachable Drive is an error too', () async {

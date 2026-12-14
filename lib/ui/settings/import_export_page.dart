@@ -184,8 +184,17 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
       ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 8)));
     Directory? tmp;
     try {
-      tmp = await _tmp();
-      final (:name, :missing) = await service.export(tmp, notebookId: book?.id, notebookName: book?.name);
+      final String name;
+      final int missing;
+      try {
+        tmp = await _tmp();
+        (:name, :missing) = await service.export(tmp, notebookId: book?.id, notebookName: book?.name);
+      } finally {
+        // Before the result is shown: that stays until somebody looks, and until then the phone would be kept
+        // awake and the notification would say that it is still at work.
+        await _removeTmp(tmp);
+        service.end();
+      }
       final lacks = missing == 0 ? '' : '有 $missing 個圖片或影片在雲端硬碟裡找不到，沒有放進這個檔案。';
       if (mounted) {
         await showDialog<void>(
@@ -204,9 +213,6 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
     } catch (e, st) {
       AppLog.error('export.failed', e, st);
       say(mounted ? _message(e) : '匯出沒有完成。${_message(e)}');
-    } finally {
-      await _removeTmp(tmp);
-      service.end();
     }
   }
 

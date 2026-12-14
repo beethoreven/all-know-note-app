@@ -263,13 +263,24 @@ class GoogleDriveStore implements CloudStore {
     final length = await file.length();
     if (length > _resumableFrom) {
       final made = await ResumableUpload(
-        token: () => auth.driveAccessToken(interactive: interactive),
+        // Never with a screen of Google's: the user may have left long ago, and whoever uploads a large file
+        // has used the Drive before. Without an answer it counts as a lost connection.
+        token: () => auth.driveAccessToken(interactive: false).timeout(_normalTimeout),
         tokenRefused: auth.dropDriveToken,
         errorFor: _errorFor,
         triesInVain: patient ? 24 : 12,
       ).send(file,
           metadata: {'name': name, 'parents': [folderId]}, mime: mime, fields: _fields, onProgress: onProgress);
-      return _file(drive.File.fromJson(made));
+      if (made['id'] is String) return _file(drive.File.fromJson(made));
+      // All there, but the answer that described it got lost: it is found by its name.
+      for (var n = 1;; n++) {
+        try {
+          return await findByName(name) ?? (throw const CloudError('network', '無法確認檔案有沒有存好，請稍後再試'));
+        } on CloudError catch (e) {
+          if (e.kind != 'network' || n == (patient ? 24 : 3)) rethrow;
+          await Future<void>.delayed(Duration(seconds: n < 5 ? n : 30));
+        }
+      }
     }
     return _call((api) async => _file(await api.files.create(
           drive.File(name: name, parents: [folderId]),

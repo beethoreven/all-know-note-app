@@ -36,8 +36,11 @@ class WorkNotice {
       return;
     }
     // Without the permission the work goes on all the same, only unseen. Nobody is asked out of the blue.
-    if (before == null && text != null && who != sync) _send('ask', null);
-    if (!was) return _send('show', text);
+    final starts = before == null && text != null;
+    if (starts && who != sync) _send('ask', null);
+    // Each of them, not only the first: the phone may have refused the first one (a sync with the app not in
+    // front), and an "update" would never bring the service up.
+    if (starts) return _send('show', text);
     // A moment later, with what is said by then: the last word is never the one that gets lost.
     _later ??= Timer(_gap, () {
       _later = null;

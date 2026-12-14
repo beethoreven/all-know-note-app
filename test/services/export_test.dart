@@ -156,8 +156,8 @@ void main() {
     s.update('太快了');
     s.update('下一步');
     await moment();
-    // Something else runs at the same time: the notification goes with the last of them, and nobody is
-    // asked for the sync.
+    // Something else runs at the same time: it asks for the service again (the first may have been refused),
+    // the notification goes with the last of them, and nobody is asked for the sync.
     notice.say(WorkNotice.sync, '上傳');
     s.end();
     await moment();
@@ -165,7 +165,19 @@ void main() {
     notice.say(WorkNotice.sync, '趕不上');
     notice.say(WorkNotice.sync, null);
     await moment();
-    expect(told, [('ask', null), ('show', '正在匯出'), ('update', '下一步'), ('update', '上傳'), ('stop', null)]);
+    expect(told, [('ask', null), ('show', '正在匯出'), ('update', '下一步'), ('show', '上傳'), ('stop', null)]);
+  });
+
+  test('a moment without a network between the encryption and the upload doesn\'t cost the export', () async {
+    await a.write('一則');
+    final s = ExportService(
+        store: a.store, sync: a.sync, appVersion: () => '0.1.0', cloud: ({required interactive}) => cloud, retryPause: Duration.zero);
+    cloud.foldersFail = 3;
+    final done = await s.export(tmp(a));
+    expect(cloud.files.values.any((f) => f.name == done.name), isTrue);
+    // For good, it ends and says so.
+    cloud.foldersFail = 1000;
+    await expectLater(s.export(tmp(a)), throwsA(isA<CloudError>().having((e) => e.kind, 'kind', 'network')));
   });
 
   test('what is in the trash stays out', () async {

@@ -75,7 +75,20 @@ class ImportResult {
 /// - Import also takes that zip unencrypted (a transfer package), made on a computer to bring notes from
 ///   another app. The app never writes one, so an export never leaves the phone readable.
 class ExportService {
-  ExportService({required this.store, required this.sync, required this.appVersion, required this.cloud, this.awake, this.notice});
+  ExportService(
+      {required this.store,
+      required this.sync,
+      required this.appVersion,
+      required this.cloud,
+      this.awake,
+      this.notice,
+      this.retryPause = const Duration(seconds: 5)});
+
+  /// Between two tries of a step that the network broke off ([_patiently]).
+  final Duration retryPause;
+
+  /// About ten minutes, like the downloads before and the upload after.
+  static const _tries = 120;
 
   final Store store;
   final SyncEngine sync;
@@ -241,11 +254,26 @@ class ExportService {
     await AknCrypto.encryptFile(
         plain: zipFile, out: out, header: header, key: key.bytes, onProgress: _percent('正在加密'));
     await zipFile.delete();
-    final folderId = await drive.folder(folder);
+    final folderId = await _patiently(() => drive.folder(folder));
+    update('正在存到雲端硬碟');
     await drive.upload(folderId, name, out, 'application/octet-stream', patient: true, onProgress: _percent('正在存到雲端硬碟'));
     await out.delete();
     AppLog.info('export.done', {'notes': notes.length, 'missing': missing});
     return (name: name, missing: missing);
+  }
+
+  /// Tries [ask] again while the cloud can't be reached: by now the export has taken long enough that a
+  /// moment without a network must not cost all of it.
+  Future<T> _patiently<T>(Future<T> Function() ask) async {
+    for (var n = 1;; n++) {
+      try {
+        return await ask();
+      } on CloudError catch (e) {
+        if (e.kind != 'network' || n == _tries) rethrow;
+        update('網路中斷，等恢復後接著做');
+        await Future<void>.delayed(retryPause);
+      }
+    }
   }
 
   // ── Import ─────────────────────────────────────────────────
