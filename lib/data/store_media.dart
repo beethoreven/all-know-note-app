@@ -147,8 +147,8 @@ extension StoreMedia on Store {
           continue;
         }
         final id = _parse(file)?.id;
-        if (id == null || keep.contains(id) || modified.isAfter(cutoff)) continue;
-        if (await _onlyCopyOfNamed(id)) continue;
+        if (id == null || keep.contains(id)) continue;
+        if (await _onlyCopyOfNamed(id) || modified.isAfter(cutoff)) continue;
         await file.delete();
         // ★ Whether the cloud has it is asked in the statement itself: an upload may be writing that into
         //   the row right now.

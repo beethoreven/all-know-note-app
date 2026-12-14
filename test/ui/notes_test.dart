@@ -165,6 +165,55 @@ void main() {
     expect((await onlyNote(tester, store)).updatedAt, at.millisecondsSinceEpoch);
   });
 
+  group('reminders', () {
+    appTest('set on a note: the phone is asked to show it, the list marks it, and it can be taken away', (tester) async {
+      notifications.granted = false;
+      final store = await pumpApp(tester, before: (s) => addNote(s, '繳費'));
+      await tap(tester, '繳費');
+      expect(notifications.asked, 0, reason: 'nothing to remind of yet');
+      await tap(tester, find.byTooltip('設定提醒'));
+      expect(find.text('拿掉提醒'), findsNothing);
+      await tap(tester, '明天早上 9:00');
+      expect(notifications.asked, 1);
+      final at = (await onlyNote(tester, store)).remindAt!;
+      expect(notifications.pending.values.single.at, at);
+      expect(find.text(momentText(at)), findsOneWidget);
+      expect(find.textContaining('沒有允許'), findsNothing);
+      await tap(tester, '返回');
+      expect(find.byWidgetPredicate((w) => w is Icon && w.semanticLabel == '有提醒'), findsOneWidget);
+      await tap(tester, '繳費');
+      await tap(tester, find.byTooltip('修改提醒'));
+      await tap(tester, '拿掉提醒');
+      expect((await onlyNote(tester, store)).remindAt, isNull);
+      expect(notifications.pending, isEmpty);
+    });
+
+    appTest('without the permission the note says that it won\'t show, with the way there', (tester) async {
+      notifications
+        ..granted = false
+        ..answer = false;
+      final store = await pumpApp(tester, before: (s) => addNote(s, '繳費'));
+      await tap(tester, '繳費');
+      await tap(tester, find.byTooltip('設定提醒'));
+      await tap(tester, '明天早上 9:00');
+      expect((await onlyNote(tester, store)).remindAt, isNotNull, reason: 'set all the same');
+      await tap(tester, find.textContaining('時間到不會提醒。點這裡打開'));
+      expect(notifications.settingsOpened, 1);
+    });
+
+    appTest('a tap on the notification opens the note, also when it starts the app', (tester) async {
+      late String id;
+      await pumpApp(tester, before: (s) async {
+        notifications.launchedBy = id = (await addNote(s, '繳費', body: textBody('水電'))).id;
+      });
+      expect(find.text('編輯'), findsOneWidget);
+      await tap(tester, '返回');
+      notifications.tap(id);
+      await settle(tester);
+      expect(find.text('編輯'), findsOneWidget);
+    });
+  });
+
   group('notebooks', () {
     appTest('a new one; ＋ inside it writes into it; deleting it moves its notes', (tester) async {
       final store = await pumpApp(tester);

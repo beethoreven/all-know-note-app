@@ -21,6 +21,7 @@ import '../links.dart';
 import '../notes/note_list.dart';
 import '../notes/notebook_picker.dart';
 import '../notes/tags_page.dart';
+import 'reminder_picker.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/type_to_confirm.dart';
@@ -415,6 +416,17 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
     }
   }
 
+  Future<void> _remind() async {
+    final to = await pickReminder(context, _saved!.remindAt);
+    if (to == null || !mounted) return;
+    await _store.setReminder(_saved!.id, to.at);
+    _syncSoon();
+    if (to.at == null) return;
+    // Asked only once there is something to remind of, when it is plain what for.
+    final ok = await ref.read(reminderServiceProvider).ensureAllowed();
+    if (mounted && ok) toast(context, '會在 ${momentText(to.at!)} 提醒');
+  }
+
   // ── Putting things in ───────────────────────────────────────
 
   Size get _screen {
@@ -646,6 +658,11 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
               onPressed: _star,
               icon: Icon(note.starred ? Icons.star_rounded : Icons.star_outline_rounded,
                   color: note.starred ? c.star : c.text2)),
+          IconButton(
+              tooltip: note.remindAt == null ? '設定提醒' : '修改提醒',
+              onPressed: _remind,
+              icon: Icon(note.remindAt == null ? Icons.alarm_add_rounded : Icons.alarm_on_rounded,
+                  color: note.remindAt == null ? c.text2 : c.accent)),
           IconButton(tooltip: '標籤', onPressed: _tags, icon: Icon(Icons.label_outline_rounded, color: c.text2)),
         ],
       ]),
@@ -664,6 +681,7 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
         Wrap(spacing: 8, children: [
           for (final tag in note.tags) Text('#$tag', style: t.bodySmall!.copyWith(color: c.accent)),
         ]),
+      if (note.remindAt case final at? when !note.trashed) ReminderLine(at: at),
       Text('建立 ${momentText(note.createdAt)}　修改 ${momentText(note.updatedAt)}',
           style: t.labelSmall!.copyWith(color: c.muted)),
     ]);

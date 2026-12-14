@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The small icon of a reminder: the app's owl notebook in one colour (Android uses only the shape). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="1024" android:viewportHeight="1024">
+    <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd"
+        android:pathData="M180 120 C215 170 285 190 350 183 L674 183 C739 190 809 170 844 120 C868 185 868 245 868 295 L868 850 Q868 924 794 924 L230 924 Q156 924 156 850 L156 295 C156 245 156 185 180 120 Z
+        M377 290 a140 140 0 1 0 0.1 0 Z M647 290 a140 140 0 1 0 0.1 0 Z
+        M300 690 h424 v56 h-424 Z M300 800 h270 v56 h-270 Z" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M377 365 a65 65 0 1 0 0.1 0 Z M647 365 a65 65 0 1 0 0.1 0 Z" />
+</vector>

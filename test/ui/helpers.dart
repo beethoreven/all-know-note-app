@@ -12,6 +12,7 @@ import 'package:all_know_note/services/api_client.dart';
 import 'package:all_know_note/services/auth_service.dart';
 import 'package:all_know_note/services/diagnostics.dart';
 import 'package:all_know_note/services/housekeeping.dart';
+import 'package:all_know_note/services/reminder_service.dart';
 import 'package:all_know_note/services/sync_engine.dart';
 import 'package:all_know_note/state/providers.dart';
 import 'package:all_know_note/ui/editor/media_source.dart';
@@ -33,6 +34,7 @@ import 'package:url_launcher_platform_interface/link.dart';
 import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 
 import '../services/fake_cloud.dart';
+import '../services/fake_reminders.dart';
 
 export '../services/phone.dart' show bodyOf, textBody;
 
@@ -42,6 +44,9 @@ final fixedNow = DateTime.utc(2026, 11, 11, 4);
 /// The phone's storage in the test that is running.
 late Directory dir;
 
+/// Its notifications.
+late FakeReminders notifications;
+
 /// Call first in main().
 void setUpUi() {
   driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
@@ -49,6 +54,7 @@ void setUpUi() {
     GoogleSignInPlatform.instance = NoGoogle();
     TimeRules.now = () => fixedNow;
     dir = Directory.systemTemp.createTempSync('akn_ui_');
+    notifications = FakeReminders();
   });
   tearDown(() {
     TimeRules.now = DateTime.now;
@@ -89,6 +95,11 @@ Future<Store> pumpApp(
         diagnosticsProvider.overrideWithValue(Diagnostics(store)..noBackupDir = dir.path),
         // No backend in UI tests: the daily check and feedback stay off the network.
         apiClientProvider.overrideWithValue(ApiClient(baseUrl: '')),
+        reminderServiceProvider.overrideWith((ref) {
+          final reminders = ReminderService(store, platform: notifications);
+          ref.onDispose(reminders.dispose);
+          return reminders;
+        }),
         // No phone to ask about its network.
         wifiArrivedProvider.overrideWithValue(const Stream<void>.empty()),
         ...overrides,

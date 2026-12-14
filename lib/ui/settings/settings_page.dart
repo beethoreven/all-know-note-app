@@ -14,6 +14,7 @@ import '../../services/sync_engine.dart';
 import '../../state/providers.dart';
 import '../first_run/name_dialog.dart';
 import '../shell.dart';
+import '../editor/reminder_picker.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import 'font_settings_page.dart';
@@ -228,6 +229,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ),
         ),
+      section('提醒'),
+      SwitchListTile(
+        title: const Text('這支手機要跳提醒'),
+        subtitle: const Text('有多支手機登入同一個帳號時，每一支都會響，可以關掉其中幾支。在別支手機設的提醒，要先打開這支的 App 同步過才會響'),
+        isThreeLine: true,
+        value: raw[Keys.reminders] != '0',
+        onChanged: (v) => store.setSetting(Keys.reminders, v ? null : '0'),
+      ),
+      if (raw[Keys.reminders] != '0') const ReminderBlocked(padding: EdgeInsets.fromLTRB(16, 0, 16, 8)),
       section('手機空間'),
       const _SpaceTile(),
       section('字體與版本'),

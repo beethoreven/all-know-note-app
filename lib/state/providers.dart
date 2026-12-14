@@ -19,6 +19,7 @@ import '../services/font_manager.dart';
 import '../services/housekeeping.dart';
 import '../services/image_service.dart';
 import '../services/network.dart';
+import '../services/reminder_service.dart';
 import '../services/sync_engine.dart';
 import '../services/text_order.dart';
 import '../services/video_service.dart';
@@ -66,6 +67,13 @@ final housekeepingProvider = Provider<Housekeeping>((ref) => Housekeeping(
       fonts: ref.watch(fontManagerProvider),
       diagnostics: ref.watch(diagnosticsProvider),
     ));
+
+/// The phone's reminders; started by the gate.
+final reminderServiceProvider = Provider<ReminderService>((ref) {
+  final reminders = ReminderService(ref.watch(storeProvider));
+  ref.onDispose(reminders.dispose);
+  return reminders;
+});
 
 /// The app's version (x.y.z) and build number, read once at start-up in main().
 final appVersionProvider = Provider<String>((ref) => '0.0.0');

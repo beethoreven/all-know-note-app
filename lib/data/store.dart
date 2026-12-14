@@ -21,6 +21,9 @@ abstract final class Keys {
   static const theme = 'theme'; // 'system' (default) | 'light' | 'dark'
   static const sort = 'note_sort'; // NoteSort.code
 
+  /// '0': this phone shows no reminders.
+  static const reminders = 'reminders';
+
   /// The notebook new notes go to, and when that was chosen (ms).
   static const defaultNotebook = 'default_notebook';
   static const defaultNotebookAt = 'default_notebook_at';
@@ -280,7 +283,7 @@ class Store {
     return db
         .customSelect(
           'SELECT n.id, n.notebook_id, n.title, substr(n.body_plain, 1, $_snippetChars) AS snippet, n.created_at, '
-          'n.updated_at, n.starred, n.remind_at IS NOT NULL AS reminds, n.trashed_at, '
+          'n.updated_at, n.starred, n.remind_at, n.trashed_at, '
           '${_has(MediaKind.image)} AS image, ${_has(MediaKind.animation)} AS animation, ${_has(MediaKind.video)} AS video '
           'FROM notes n WHERE ${where.join(' AND ')} ORDER BY $order, n.id',
           variables: args,
@@ -297,7 +300,7 @@ class Store {
                   createdAt: r.read<int>('created_at'),
                   updatedAt: r.read<int>('updated_at'),
                   starred: r.read<bool>('starred'),
-                  hasReminder: r.read<bool>('reminds'),
+                  remindAt: r.readNullable<int>('remind_at'),
                   trashedAt: r.readNullable<int>('trashed_at'),
                   hasImage: r.read<bool>('image'),
                   hasAnimation: r.read<bool>('animation'),

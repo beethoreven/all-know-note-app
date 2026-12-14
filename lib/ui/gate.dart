@@ -36,14 +36,19 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
   /// An import or restore on the first-launch page is running: stay on that page until it's done.
   bool _firstRunBusy = false;
 
+  late final _reminders = ref.read(reminderServiceProvider);
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _reminders.toOpen.addListener(_openReminded);
+    unawaited(_reminders.start());
   }
 
   @override
   void dispose() {
+    _reminders.toOpen.removeListener(_openReminded);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -54,8 +59,17 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
     // On the first-launch and the forced-update page too, where someone may stay for long.
     unawaited(ref.read(housekeepingProvider).onReturn());
     if (!_started) return;
+    unawaited(_reminders.look().catchError((_) {}));
     AppLog.info('app.resumed');
     unawaited(_background());
+  }
+
+  /// Opens the note whose reminder was tapped, once the main screen is there.
+  void _openReminded() {
+    final id = _reminders.toOpen.value;
+    if (id == null || !_started || !mounted) return;
+    _reminders.toOpen.value = null;
+    unawaited(openNote(context, id: id));
   }
 
   /// The daily check and the sync; neither ever shows a Google screen by itself.
@@ -119,6 +133,7 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
 
   Future<void> _onMainScreen() async {
     _started = true;
+    _openReminded();
     await _background();
     if (!mounted) return;
     if (await _offerCrashFeedback() || !mounted) return;

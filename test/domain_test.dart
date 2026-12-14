@@ -46,7 +46,7 @@ void main() {
   test('a list shows the title, or the first line, or what the note holds', () {
     NoteSummary s(String title, String snippet, {bool image = false, bool gif = false}) => NoteSummary(
         id: 'n', notebookId: 'b', title: title, snippet: snippet, createdAt: 0, updatedAt: 0, starred: false,
-        hasReminder: false, hasImage: image, hasAnimation: gif, hasVideo: false);
+        hasImage: image, hasAnimation: gif, hasVideo: false);
     expect((s('標題', '一\n二').heading, s('標題', '一\n二').preview), ('標題', '一 二'));
     expect((s('', '\n 一 \n二\n三').heading, s('', '\n 一 \n二\n三').preview), ('一', '二 三'));
     expect(s('', ' \n', image: true).heading, '（圖片）');

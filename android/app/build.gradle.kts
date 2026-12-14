@@ -18,10 +18,14 @@ val hasReleaseKey = !keyProps.isEmpty
 android {
     // Package name: can never change after release.
     namespace = "tw.com.tutorarthur.allknownote"
-    compileSdk = flutter.compileSdkVersion
+    // flutter_local_notifications needs 37. Back to flutter.compileSdkVersion (36 in Flutter 3.50) once
+    // Flutter's own is that new.
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
+        // java.time for flutter_local_notifications.
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
@@ -69,6 +73,8 @@ flutter {
 }
 
 dependencies {
+    // Checked on Google Maven 2026-12-14: 2.1.5 is the latest.
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
     // Shrinking and trimming note videos (VideoChannel.kt). The version is set once in
     // android/build.gradle.kts, together with the player that video_player brings.
     val media3Version: String by rootProject.extra

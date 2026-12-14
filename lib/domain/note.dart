@@ -371,10 +371,10 @@ class NoteSummary {
       required this.createdAt,
       required this.updatedAt,
       required this.starred,
-      required this.hasReminder,
       required this.hasImage,
       required this.hasAnimation,
       required this.hasVideo,
+      this.remindAt,
       this.trashedAt});
 
   final String id;
@@ -386,11 +386,13 @@ class NoteSummary {
   final int createdAt;
   final int updatedAt;
   final bool starred;
-  final bool hasReminder;
+  final int? remindAt;
   final bool hasImage;
   final bool hasAnimation;
   final bool hasVideo;
   final int? trashedAt;
+
+  bool get hasReminder => remindAt != null;
 
   List<String> get _lines => [for (final l in snippet.split('\n')) if (l.trim().isNotEmpty) l.trim()];
 
