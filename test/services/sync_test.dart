@@ -562,6 +562,9 @@ void main() {
       expect(await b.sync.mediaOn, isTrue);
       expect(cloud.files.length, before);
       expect(cloud.trashed, isEmpty);
+      // A row with neither a phone nor a cloud copy would say that the file is nowhere, and changing the
+      // account would no longer be held back for it.
+      expect([for (final r in await b.store.mediaRows()) if (!r.hasLocal && r.cloudFileId == null) r.id], isEmpty);
       expect(await b.content(gif), isNotNull);
     });
 

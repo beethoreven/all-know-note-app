@@ -354,7 +354,11 @@ extension SyncMedia on SyncEngine {
       }
       // With room again the table can be written.
       for (final (f, _) in brought) {
-        await store.setMediaLocal(f.id, false);
+        // ★ One that another phone uploaded had no row until it was brought here. Left behind, its row would
+        //   say that the file is neither here nor in the cloud (_anyOnlyInCloud).
+        (await store.mediaRow(f.id))?.cloudFileId == null
+            ? await store.deleteMediaRow(f.id)
+            : await store.setMediaLocal(f.id, false);
       }
       await store.setSetting(SyncKeys.mediaSwitchingOff, null);
       throw const SyncProblem('下載失敗，手機的空間不足，所以沒有關閉。這次下載的檔案已經清掉，圖片與影片都還在雲端。請先騰出空間再試');
