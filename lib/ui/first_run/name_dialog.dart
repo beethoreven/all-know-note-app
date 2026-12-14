@@ -44,7 +44,7 @@ class _NameDialogState extends State<_NameDialog> {
     return AlertDialog(
       title: const Text('你的名字'),
       content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text('會顯示成「你設定的名字」的筆記，最多 ${Limits.userNameMaxChars} 個字。', style: Theme.of(context).textTheme.bodySmall),
+        Text('首頁會顯示成「你設定的名字的筆記」，最多 ${Limits.userNameMaxChars} 個字。', style: Theme.of(context).textTheme.bodySmall),
         const SizedBox(height: 12),
         TextField(
           controller: _text,
