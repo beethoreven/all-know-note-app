@@ -83,7 +83,7 @@ dependencies {
 }
 
 // A release build without the real key is refused unless explicitly allowed
-// (AKN_ALLOW_DEBUG_SIGNING=1), so a debug-signed build never ends up on a family phone.
+// (AKN_ALLOW_DEBUG_SIGNING=1), so a debug-signed build is never handed out by mistake.
 tasks.configureEach {
     if (name == "assembleRelease" || name == "bundleRelease") {
         doFirst {
