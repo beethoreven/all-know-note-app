@@ -101,7 +101,7 @@ Future<void> _importPicked(BuildContext context, WidgetRef ref, List<File> files
     final parts = [
       '新增 ${result.added} 則',
       if (result.updated > 0) '更新 ${result.updated} 則',
-      if (result.kept > 0) '手機上的比較新、沒有動的 ${result.kept} 則',
+      if (result.kept > 0) '手機上已有相同或更新版本的 ${result.kept} 則',
     ].join('、');
     if (!many && result.skipped.isEmpty && result.missing == 0) {
       toast(context, '匯入完成：$parts', duration: const Duration(seconds: 4));

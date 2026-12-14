@@ -101,9 +101,12 @@ class LocalReminderPlatform implements ReminderPlatform {
         // A moment, not a time on the clock: travelling doesn't move it, and no time zone table is needed.
         scheduledDate: tz.TZDateTime.fromMillisecondsSinceEpoch(tz.UTC, s.at),
         notificationDetails: _details,
-        // Exact alarms can only be off on Android 12, where the user may have switched them off.
+        // ★ As an alarm clock, not merely "exact": some makers' Androids turn exact alarms of apps into ones
+        //   that may be an hour late, to save power, and leave only alarm clocks alone. It costs an alarm
+        //   icon in the status bar. Exact alarms can only be off on Android 12, where the user may have
+        //   switched them off.
         androidScheduleMode: await _android?.canScheduleExactNotifications() ?? false
-            ? AndroidScheduleMode.exactAllowWhileIdle
+            ? AndroidScheduleMode.alarmClock
             : AndroidScheduleMode.inexactAllowWhileIdle,
       );
 
