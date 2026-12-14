@@ -175,7 +175,7 @@ void main() {
     await settle(tester);
     await tester.tap(find.text('隱私權政策'));
     await settle(tester);
-    expect(find.textContaining('你寫的筆記、圖片與影片只存在你的手機'), findsOneWidget);
+    expect(find.textContaining('你寫的筆記、圖片、GIF 與影片只存在你的手機'), findsOneWidget);
     await tester.tap(find.byTooltip('返回'));
     await settle(tester);
     await tester.tap(find.byTooltip('更多'));

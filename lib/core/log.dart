@@ -166,7 +166,7 @@ abstract final class AppLog {
       r'(?<![\w(])\(?0\d{1,2}\)?[-\s]?\d{3,4}[-\s]?\d{4}(?!\d)');
   // Android ID 這類 16 位十六進位的裝置識別碼。
   static final _deviceId = RegExp(r'\b[0-9a-fA-F]{16}\b');
-  static final _fileName = RegExp(r'[^\s/\\:"]+\.(akn|otf|ttf|gz|jpg|jpeg|png|json|zip|sqlite)\b', caseSensitive: false);
+  static final _fileName = RegExp(r'[^\s/\\:"]+\.(akn|otf|ttf|gz|jpg|jpeg|png|webp|gif|heic|heif|mp4|json|zip|sqlite)\b', caseSensitive: false);
   static final _ip = RegExp(r'\b\d{1,3}(?:\.\d{1,3}){3}\b');
   // 雲端硬碟的檔案編號這類長字串;紀錄的 UUID 保留(除錯需要),所以排除 UUID 的形狀。
   // 前後都要是整段字串的邊界(不能接在字母、數字、- 後面),否則 UUID 第一段之後的 27 個字會被當成檔案編號。

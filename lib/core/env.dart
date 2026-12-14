@@ -13,7 +13,7 @@ abstract final class Env {
   /// (ALL_KNOW_NOTE__GOOGLE_CLIENT_ID).
   static const webClientId = String.fromEnvironment(
     'AKN_WEB_CLIENT_ID',
-    defaultValue: '',
+    defaultValue: '258026525128-begt7a128rupobo0q3k7ujr7qperqi8i.apps.googleusercontent.com',
   );
 
   static bool get googleConfigured => webClientId.isNotEmpty;

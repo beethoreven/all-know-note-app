@@ -10,4 +10,10 @@ void main() {
     expect(AppLog.redact('mail me at someone@example.com', maxLength: null), 'mail me at [email]',
         reason: 'keeping it whole still masks personal data');
   });
+
+  test('names of files a person may have given are masked, whatever their kind', () {
+    for (final ext in ['akn', 'jpg', 'png', 'webp', 'gif', 'heic', 'mp4']) {
+      expect(AppLog.redact('cannot open 生日派對.$ext now'), 'cannot open [檔名].$ext now');
+    }
+  });
 }
