@@ -47,6 +47,9 @@ abstract final class Timing {
   /// from when somebody last looked at the phone's copy (or added it).
   static const cacheKeep = Duration(days: 7);
 
+  /// A file in the user's Drive that no note uses goes to Drive's trash once it has been there this long.
+  static const cloudUnusedKeep = Duration(days: 7);
+
   /// Returning to the app clears what is over by its age at most this often.
   static const housekeepingInterval = Duration(hours: 1);
 

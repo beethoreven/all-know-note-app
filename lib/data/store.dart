@@ -426,7 +426,9 @@ class Store {
     await db.transaction(() async {
       await changeNotes(ids, emptied);
       for (final id in ids) {
-        await (db.update(db.notes)..where((t) => t.id.equals(id))).write(const NotesCompanion(deleted: Value(true)));
+        await (db.update(db.notes)..where((t) => t.id.equals(id))).write(
+            // A new version of the text too: the old name must not stand for an emptied one.
+            NotesCompanion(deleted: const Value(true), contentRev: Value(newId())));
         await deleteDraft(editDraftKey(id));
       }
     });
@@ -455,6 +457,14 @@ class Store {
     await deleteForGood(due);
     AppLog.info('store.trash_emptied', {'n': due.length});
   }
+
+  /// Whether any note holds something this version can't read ([NoteBody.hasUnknown]).
+  Future<bool> anyUnknown() async => (await (db.selectOnly(db.notes)
+            ..addColumns([db.notes.id])
+            ..where(db.notes.unknown & db.notes.deleted.equals(false))
+            ..limit(1))
+          .get())
+      .isNotEmpty;
 
   // ── Tags ───────────────────────────────────────────────────
 

@@ -28,6 +28,7 @@ class FakeCloud implements CloudStore {
   @override
   Future<List<CloudFile>> listAppData(String namePrefix) async {
     _check();
+    listings++;
     await beforeList?.call();
     return [
       for (final e in files.entries)
@@ -35,9 +36,20 @@ class FakeCloud implements CloudStore {
     ];
   }
 
+  /// What happens while a file of the hidden area is being read.
+  Future<void> Function()? beforeRead;
+
+  /// Files of the hidden area are stored, but the app never hears.
+  bool loseAnswers = false;
+
+  void _answer() {
+    if (loseAnswers) throw const CloudError('network', 'no answer');
+  }
+
   @override
   Future<Uint8List> readAppData(String fileId) async {
     _check();
+    await beforeRead?.call();
     final e = files[fileId];
     if (e == null) throw const CloudError('not_found', 'not found');
     return Uint8List.fromList(e.bytes);
@@ -48,6 +60,7 @@ class FakeCloud implements CloudStore {
     _check();
     final id = _id();
     files[id] = FakeEntry(name, bytes, Map.of(props), appData: true);
+    _answer();
     return files[id]!.toCloud(id);
   }
 
@@ -58,6 +71,7 @@ class FakeCloud implements CloudStore {
     if (e == null) throw const CloudError('not_found', 'not found');
     e.bytes = bytes;
     e.props.addAll(props);
+    _answer();
     return e.toCloud(fileId);
   }
 
@@ -111,6 +125,7 @@ class FakeCloud implements CloudStore {
         name: f.name,
         size: f.size,
         md5: tellsNoMd5 ? null : f.md5,
+        createdAt: files[id]!.createdAt,
         trashed: trashed.contains(id) || trashedFolders.contains(files[id]!.folder),
         props: f.props);
   }
@@ -183,6 +198,22 @@ class FakeCloud implements CloudStore {
     return null;
   }
 
+  /// How often the app's hidden area was listed.
+  int listings = 0;
+
+  @override
+  Future<List<CloudFile>> listFiles() async {
+    _check();
+    return [for (final e in files.entries) if (!e.value.appData) _told(e.key)];
+  }
+
+  @override
+  Future<void> setTrashed(String fileId, bool on) async {
+    _check();
+    if (refuses[fileId] case final kind?) throw CloudError(kind, 'refused');
+    on ? trashed.add(fileId) : trashed.remove(fileId);
+  }
+
   @override
   Future<void> delete(String fileId) async {
     _check();
@@ -199,6 +230,7 @@ class FakeEntry {
   final Map<String, String> props;
   final bool appData;
   final String? folder;
+  DateTime createdAt = DateTime.now();
 
   /// Like Drive, files in the user's folders report the MD5 of what arrived.
   CloudFile toCloud(String id) => CloudFile(
