@@ -104,7 +104,10 @@ Google 登入的用戶端 ID 與後端網址寫在 `lib/core/env.dart`，也可�
 
 ### 打包正式版
 
-1. 把簽章金鑰的資訊寫進 `android/key.properties`（不進版控）：`storeFile`、`storePassword`、`keyAlias`、`keyPassword`。
+1. 第一次要先產生簽章金鑰。程式會問密碼，並寫好 `android/key.properties`（不進版控）。金鑰的資料夾要備份：遺失就不能再更新已經安裝的 App。
+   ```bash
+   tool/make_release_key.sh
+   ```
 2. 建置，產生的 `build/app/outputs/flutter-apk/app-release.apk` 同時支援三種處理器：
    ```bash
    flutter build apk --release
@@ -220,7 +223,10 @@ The Google client ID and the backend's address are in `lib/core/env.dart` and ca
 
 ### Packaging a release
 
-1. Put the signing key's details in `android/key.properties` (not in version control): `storeFile`, `storePassword`, `keyAlias`, `keyPassword`.
+1. The first time, make the signing key. The script asks for a password and writes `android/key.properties` (not in version control). Back the key's folder up: without it, installed apps can never be updated.
+   ```bash
+   tool/make_release_key.sh
+   ```
 2. Build. `build/app/outputs/flutter-apk/app-release.apk` supports all three processor types:
    ```bash
    flutter build apk --release
