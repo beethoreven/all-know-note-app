@@ -260,11 +260,19 @@ class SyncEngine extends ChangeNotifier {
     final previous = await store.getSetting(SyncKeys.account);
     if (previous == user.sub) return;
     if (previous != null && await _anyOnlyInCloud()) throw const SyncProblem(_inOtherAccount);
-    // Another account's Drive: nothing is there yet, so everything goes up like new.
-    await store.forgetMediaCloud();
-    await store.forgetCloudVersions();
-    await store.setSetting(SyncKeys.reconciledDay, null);
-    await store.setSetting(SyncKeys.account, user.sub);
+    // Another account's Drive: everything goes up like new, unless this phone synced with it before.
+    if (previous != null) await store.setAsideCloudVersions(previous);
+    final kept = await store.keptCloudVersions(user.sub);
+    // ★ All or nothing: stopped half-way with the account still the old one, the next try would keep
+    //   these versions as the old account's, and that cloud's older texts would later win over newer ones.
+    await store.db.transaction(() async {
+      await store.forgetMediaCloud();
+      await store.forgetCloudVersions();
+      if (kept != null) await store.takeUpCloudVersions(kept);
+      await store.setSetting(SyncKeys.reconciledDay, null);
+      await store.setSetting(SyncKeys.account, user.sub);
+    });
+    await store.dropKeptCloudVersions(user.sub);
   }
 
   static const _inOtherAccount = '有圖片或影片只存在另一個 Google 帳號的雲端硬碟。請先登入原本的帳號，'

@@ -4,12 +4,15 @@ import 'dart:io';
 
 import 'package:all_know_note/core/constants.dart';
 import 'package:all_know_note/core/time.dart';
+import 'package:all_know_note/data/database.dart';
 import 'package:all_know_note/data/store.dart';
 import 'package:all_know_note/domain/note.dart';
 import 'package:all_know_note/domain/note_filter.dart';
+import 'package:all_know_note/services/auth_service.dart';
 import 'package:all_know_note/services/drive_store.dart';
 import 'package:all_know_note/services/sync_engine.dart';
 import 'package:drift/drift.dart' show driftRuntimeOptions;
+import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
 
@@ -394,6 +397,72 @@ void main() {
       await a.sync.setNotesOn(true);
       expect(cloud.files.values.where((f) => f.name.startsWith('akn_note_')), hasLength(1));
     });
+  });
+
+  test('cloud account A, then B, then A again: A\'s cloud gets what was done meanwhile, nothing comes back and '
+      'nothing is doubled', () async {
+    final clouds = {'acc-a': FakeCloud(), 'acc-b': FakeCloud()};
+    final dir = Directory.systemTemp.createTempSync('akn_switch_');
+    final store = Store(AppDb(NativeDatabase.memory()),
+        filesDir: Directory('${dir.path}/files'), cacheDir: Directory('${dir.path}/cache'));
+    final auth = _Switching(MemoryStorage()..values['auth_user'] = jsonEncode({'sub': 'acc-a', 'email': 'a@example.com'}));
+    await auth.init();
+    final sync = SyncEngine(
+        store: store,
+        auth: auth,
+        cloud: ({required interactive}) => clouds[auth.user!.sub]!,
+        retryPause: Duration.zero);
+    addTearDown(() async {
+      sync.dispose();
+      await store.db.close();
+      dir.deleteSync(recursive: true);
+    });
+    Future<void> use(String account) async {
+      auth.who = SignedInUser(sub: account, email: '$account@example.com');
+      if (await sync.notesOn) await sync.setNotesOn(false);
+      await sync.setNotesOn(true);
+      expect(sync.state, SyncState.ok);
+    }
+
+    final book = await store.defaultNotebook();
+    Future<Note> write(String title, [Note? over]) => store.save(NoteInput(
+        id: over?.id, notebookId: over?.notebookId ?? book, title: title, body: NoteBody.empty, baseRev: over?.contentRev));
+    await write('留著');
+    final gone = await write('要刪掉的');
+    final edited = await write('會改的');
+    final both = await write('兩邊都改');
+    final shelf = await store.createNotebook('書架');
+    await use('acc-a');
+    // Another phone on A's cloud.
+    final other = await Phone.create(clouds['acc-a']!, sub: 'acc-a');
+    addTearDown(other.dispose);
+    await other.sync.setNotesOn(true);
+
+    await use('acc-b');
+    await store.deleteForGood([gone.id]);
+    await write('改過了', (await store.byId(edited.id))!);
+    await write('這支改的', (await store.byId(both.id))!);
+    await store.renameNotebook(shelf, '大書架');
+    await sync.syncNow();
+    // Meanwhile the other phone changes a note in A's cloud too: that is a real conflict.
+    await other.write('那支改的', '', (await other.store.byId(both.id))!);
+    await other.sync.syncNow();
+    await use('acc-a');
+    await sync.syncNow();
+
+    final titles = [for (final n in await store.watchNotes(const NoteFilter()).first) n.heading]..sort();
+    expect(titles, ['改過了', '留著', '這支改的（衝突副本）', '那支改的'],
+        reason: 'no note came back from the cloud; only the note changed on both phones has a second version');
+    expect([for (final b in await store.watchNotebooks().first) b.name], contains('大書架'));
+    await other.sync.syncNow();
+    expect([for (final b in await other.store.watchNotebooks().first) b.name], contains('大書架'),
+        reason: 'the renamed notebook went to A\'s cloud');
+    Map<String, String> propsOf(Note n) =>
+        clouds['acc-a']!.files.values.singleWhere((f) => f.name == 'akn_note_${n.id}.json').props;
+    expect(propsOf(gone)['d'], '1', reason: 'the deletion reached A\'s cloud');
+    expect(propsOf(edited)['c'], (await store.byId(edited.id))!.contentRev, reason: 'so did the change');
+    expect(dir.listSync(recursive: true).whereType<File>().where((f) => f.path.contains('cloud_versions')),
+        hasLength(1), reason: 'B\'s versions are kept for when it is chosen again; A\'s were taken up');
   });
 
   group('files', () {
@@ -782,4 +851,14 @@ void main() {
     await a.store.cleanupMedia(onlyOld: true);
     expect(a.files, hasLength(1));
   });
+}
+
+/// An account that can be changed under the sync, as choosing another Google account does.
+class _Switching extends AuthService {
+  _Switching(super.storage);
+
+  SignedInUser? who;
+
+  @override
+  SignedInUser? get user => who ?? super.user;
 }

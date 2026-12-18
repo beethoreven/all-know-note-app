@@ -8,7 +8,90 @@ extension SyncStore on Store {
         await (db.update(db.notebooks)..where((t) => t.rev.isNotValue('')))
             .write(const NotebooksCompanion(cloudRev: Value(null)));
       });
+
+  /// Where the versions [account]'s cloud has are kept while another account's Drive is in use.
+  File _cloudVersionsFile(String account) =>
+      File('${filesDir.path}/cloud_versions/${account.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_')}.json');
+
+  /// Moving to another account's Drive: keeps what [account]'s cloud has, to be taken up again by
+  /// [restoreCloudVersions] if this phone comes back to it.
+  ///
+  /// ★ Without it, back on the first account every note looks changed on both sides: one deleted for good
+  ///   meanwhile comes back from that cloud, and one edited meanwhile gets a conflict copy of its own
+  ///   older text.
+  Future<void> setAsideCloudVersions(String account) async {
+    final n = db.notes, b = db.notebooks;
+    final notes = {
+      for (final r in await (db.selectOnly(n)
+            ..addColumns([n.id, n.cloudContentRev, n.cloudMetaRev])
+            ..where(n.cloudContentRev.isNotNull()))
+          .get())
+        r.read(n.id)!: [r.read(n.cloudContentRev), r.read(n.cloudMetaRev)],
+    };
+    final books = {
+      for (final r in await (db.selectOnly(b)
+            ..addColumns([b.id, b.cloudRev])
+            ..where(b.cloudRev.isNotNull()))
+          .get())
+        r.read(b.id)!: r.read(b.cloudRev),
+    };
+    final file = _cloudVersionsFile(account);
+    await file.parent.create(recursive: true);
+    // Whole or not at all: a half-written file would be taken as what the cloud has.
+    final part = File('${file.path}.part');
+    await part.writeAsString(jsonEncode({'notes': notes, 'notebooks': books}), flush: true);
+    await part.rename(file.path);
+  }
+
+  /// What [account]'s cloud had when this phone last synced with it, as kept by [setAsideCloudVersions];
+  /// null when nothing was kept, or it can't be read (then everything goes up like new).
+  Future<CloudVersions?> keptCloudVersions(String account) async {
+    final file = _cloudVersionsFile(account);
+    if (!await file.exists()) return null;
+    try {
+      final m = (jsonDecode(await file.readAsString()) as Map).cast<String, Object?>();
+      return (
+        notes: {
+          for (final e in (m['notes']! as Map).cast<String, Object?>().entries)
+            e.key: (e.value! as List).cast<String?>(),
+        },
+        notebooks: (m['notebooks']! as Map).cast<String, Object?>().map((k, v) => MapEntry(k, v as String?)),
+      );
+    } on Object catch (e) {
+      AppLog.warn('sync.versions_unreadable', {'type': e.runtimeType.toString()});
+      return null;
+    }
+  }
+
+  /// Back on an account's Drive: says the cloud has [kept]. Everything changed since is a change of this
+  /// phone's (or of another phone's in that cloud, which the versions then tell apart).
+  Future<void> takeUpCloudVersions(CloudVersions kept) => db.transaction(() async {
+        for (final e in kept.notes.entries) {
+          await (db.update(db.notes)..where((t) => t.id.equals(e.key)))
+              .write(NotesCompanion(cloudContentRev: Value(e.value[0]), cloudMetaRev: Value(e.value[1])));
+        }
+        for (final e in kept.notebooks.entries) {
+          await (db.update(db.notebooks)..where((t) => t.id.equals(e.key)))
+              .write(NotebooksCompanion(cloudRev: Value(e.value)));
+        }
+      });
+
+  /// Once taken up, the database says what [account]'s cloud has. A file that stays (it couldn't be
+  /// deleted) does no harm: the next move to another account writes it anew.
+  Future<void> dropKeptCloudVersions(String account) async {
+    final file = _cloudVersionsFile(account);
+    for (final f in [file, File('${file.path}.part')]) {
+      try {
+        if (await f.exists()) await f.delete();
+      } on FileSystemException catch (e) {
+        AppLog.warn('sync.versions_not_dropped', {'type': e.runtimeType.toString()});
+      }
+    }
+  }
 }
+
+/// What a cloud had, per note (content and meta version) and per notebook.
+typedef CloudVersions = ({Map<String, List<String?>> notes, Map<String, String?> notebooks});
 
 /// The versions of a note on this phone, without its text.
 class _Versions {
