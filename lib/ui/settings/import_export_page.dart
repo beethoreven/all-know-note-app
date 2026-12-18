@@ -79,6 +79,14 @@ Future<void> importFlow(BuildContext context, WidgetRef ref) async {
 Future<void> _importPicked(BuildContext context, WidgetRef ref, List<File> files, CacheLeftovers leftovers) async {
   final service = ref.read(exportServiceProvider);
   if (!_begin(context, service, '正在讀取匯出檔')) return;
+  // Taken before the first await: the import goes on when the page is left (the notes are written
+  // either way), and after that `ref` can no longer be read. Without these the images and videos would
+  // never be synced, and nobody would hear which files were left out.
+  final sync = ref.read(syncEngineProvider);
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  void say(String text) => messenger
+    ?..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 8)));
   final many = files.length > 1;
   try {
     final result = await service.importAll(
@@ -96,13 +104,26 @@ Future<void> _importPicked(BuildContext context, WidgetRef ref, List<File> files
     );
     // Not waited for: with cloud storage on, this pass uploads every imported image and video,
     // which can take hours. The import itself is done; the sync shows its own state.
-    if (result.files > 0) unawaited(ref.read(syncEngineProvider).syncNow());
-    if (!context.mounted) return;
+    if (result.files > 0) unawaited(sync.syncNow());
     final parts = [
       '新增 ${result.added} 則',
       if (result.updated > 0) '更新 ${result.updated} 則',
       if (result.kept > 0) '手機上已有相同或更新版本的 ${result.kept} 則',
     ].join('、');
+    final lines = [
+      '匯入了 ${result.files} 個檔案${result.files > 0 ? '：$parts' : ''}。',
+      if (result.missing > 0) '有 ${result.missing} 個圖片或影片不在檔案裡，手機上也沒有。',
+      if (result.skipped.isNotEmpty) ...[
+        '',
+        '沒有匯入的 ${result.skipped.length} 個檔案：',
+        for (final s in result.skipped) '・${s.name}：${s.reason}',
+      ],
+    ];
+    if (!context.mounted) {
+      // The page was left meanwhile: the summary still has to be told, on whatever screen is showing.
+      say(['匯入完成。', ...lines.where((l) => l.isNotEmpty)].join('\n'));
+      return;
+    }
     if (!many && result.skipped.isEmpty && result.missing == 0) {
       toast(context, '匯入完成：$parts', duration: const Duration(seconds: 4));
       return;
@@ -117,23 +138,17 @@ Future<void> _importPicked(BuildContext context, WidgetRef ref, List<File> files
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(result.skipped.isEmpty ? '匯入完成' : '匯入完成，有檔案沒有匯入'),
-        content: SingleChildScrollView(
-          child: Text([
-            '匯入了 ${result.files} 個檔案${result.files > 0 ? '：$parts' : ''}。',
-            if (result.missing > 0) '有 ${result.missing} 個圖片或影片不在檔案裡，手機上也沒有。',
-            if (result.skipped.isNotEmpty) ...[
-              '',
-              '沒有匯入的 ${result.skipped.length} 個檔案：',
-              for (final s in result.skipped) '・${s.name}：${s.reason}',
-            ],
-          ].join('\n')),
-        ),
+        content: SingleChildScrollView(child: Text(lines.join('\n'))),
         actions: [FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('好'))],
       ),
     );
   } catch (e, st) {
     AppLog.error('import.failed', e, st);
-    if (context.mounted) toast(context, _message(e), duration: const Duration(seconds: 5));
+    if (context.mounted) {
+      toast(context, _message(e), duration: const Duration(seconds: 5));
+    } else {
+      say('匯入沒有完成。${_message(e)}');
+    }
   } finally {
     service.end();
   }

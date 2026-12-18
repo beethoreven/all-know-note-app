@@ -321,6 +321,62 @@ void main() {
     expect(Directory(p.join(cache.path, 'file_picker')).existsSync(), isFalse);
   });
 
+  appTest('an import goes on when its page is left: the notes still sync, and how it ended is still told',
+      (tester) async {
+    GoogleSignInPlatform.instance = FakeGoogle();
+    final cache = Directory.systemTemp.createTempSync('akn_ui_cache_');
+    final paths = PathProviderPlatform.instance, pickers = FilePickerPlatform.instance;
+    final picker = FakeFilePicker();
+    PathProviderPlatform.instance = CacheFolder(cache.path);
+    FilePickerPlatform.instance = picker;
+    addTearDown(() {
+      PathProviderPlatform.instance = paths;
+      FilePickerPlatform.instance = pickers;
+      cache.deleteSync(recursive: true);
+    });
+    final archive = Archive();
+    final data = utf8.encode(jsonEncode({
+      'format_version': ExportService.formatVersion,
+      'notebooks': const [],
+      'notes': [
+        for (var i = 0; i < 300; i++)
+          {'id': 'left-$i', 'title': '第 $i 則', 'body': NoteBody.empty, 'created_at': 1, 'updated_at': 2},
+      ],
+    }));
+    archive.addFile(ArchiveFile('data.json', data.length, data));
+    final package = File(p.join(cache.path, 'file_picker', 'a1b2c3d4-0000-4000-8000-000000000001', 'transfer.zip'))
+      ..createSync(recursive: true)
+      ..writeAsBytesSync(ZipEncoder().encode(archive));
+
+    final cloud = FakeCloud();
+    final store =
+        await pumpApp(tester, signedIn: true, settings: {SyncKeys.notes: '1', SyncKeys.account: 'u1'}, overrides: [syncWith(cloud)]);
+    final service =
+        ProviderScope.containerOf(tester.element(find.byType(AllKnowNoteApp)), listen: false).read(exportServiceProvider);
+    await openMenu(tester, '匯入/匯出');
+    final before = cloud.files.length;
+    picker.next = package.path;
+    await tester.tap(find.ancestor(of: find.text('匯入'), matching: find.byWidgetPredicate((w) => w is ButtonStyleButton)));
+    // Left as soon as the import has begun.
+    for (var i = 0; i < 100 && service.step.value == null; i++) {
+      await tester.pump(const Duration(milliseconds: 1));
+    }
+    expect(service.step.value, isNotNull);
+    await tester.binding.handlePopRoute(); // Android's back
+    var said = false;
+    for (var i = 0; i < 400 && !(said && service.step.value == null && cloud.files.length > before); i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+      await tester.pump(const Duration(milliseconds: 50));
+      said = said || find.textContaining('匯入完成').evaluate().isNotEmpty;
+    }
+    expect(find.text('匯入/匯出'), findsNothing, reason: 'the page was left');
+    expect(said, isTrue, reason: 'how the import ended is told on the screen that shows');
+    expect(service.step.value, isNull);
+    expect((await notesIn(tester, store)).length, 300);
+    expect(cloud.files.length, greaterThan(before), reason: 'the imported notes are synced');
+    await settle(tester);
+  });
+
   for (final fails in [true, false]) {
     appTest('an export that ${fails ? 'fails' : 'is done'} leaves none of its work files on the phone, and is over '
         'before anybody has read how it ended', (tester) async {
