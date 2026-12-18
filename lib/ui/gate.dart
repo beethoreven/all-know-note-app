@@ -73,11 +73,18 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
   }
 
   /// The daily check and the sync; neither ever shows a Google screen by itself.
-  Future<void> _background() async {
+  ///
+  /// [meanwhile] runs while the check is under way: the check may wait for a server that has only just
+  /// woken up (DailyCheckService.coldStartWait), and what the user asked for must not wait with it.
+  Future<void> _background({Future<void> Function()? meanwhile}) async {
     final check = ref.read(dailyCheckProvider);
-    await check.maybeRun();
     unawaited(ref.read(syncEngineProvider).maybeSync());
-    // Unsent feedback (no network when it was sent) goes out now, at most 5 tries a day.
+    // Its failures are recorded by the check itself.
+    final checking = check.maybeRun().catchError((Object _) {});
+    if (meanwhile != null) await meanwhile();
+    await checking;
+    // Unsent feedback (no network when it was sent) goes out now, at most 5 tries a day. After the check,
+    // which may have renewed the pass.
     unawaited(ref.read(feedbackServiceProvider).retryQueued().catchError((_) => 0));
     if (!mounted) return;
     final newer = await check.takeNewVersion();
@@ -134,8 +141,12 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
   Future<void> _onMainScreen() async {
     _started = true;
     _openReminded();
-    await _background();
-    if (!mounted) return;
+    // A new version or an announcement is told once these are dealt with.
+    await _background(meanwhile: _afterLastTime);
+  }
+
+  /// What the last run left: a crash to tell about, notes that weren't saved.
+  Future<void> _afterLastTime() async {
     if (await _offerCrashFeedback() || !mounted) return;
     final store = ref.read(storeProvider);
     // Several can be left when the app was closed more than once.

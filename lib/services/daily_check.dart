@@ -60,6 +60,9 @@ abstract final class UpdateLinks {
   static String target(String url) => allowed(url) ? url.trim() : website;
 }
 
+/// How one check went, for [DailyCheckService.maybeRun] to decide on a quick retry.
+enum _Outcome { ok, latestUnknown, notReady, failed, busy }
+
 class ForceUpdate {
   const ForceUpdate({required this.minVersion, required this.reason, required this.url});
 
@@ -73,13 +76,27 @@ class ForceUpdate {
 /// at least 2 hours apart, at most 5 times a day. App 設定 can also check by hand (sharing the server's
 /// 10 a day).
 class DailyCheckService extends ChangeNotifier {
-  DailyCheckService({required this.store, required this.auth, required this.api, required this.appVersion});
+  DailyCheckService(
+      {required this.store,
+      required this.auth,
+      required this.api,
+      required this.appVersion,
+      this.coldStartWait = const Duration(seconds: 15)});
 
   final Store store;
   final AuthService auth;
   final ApiClient api;
   final String Function() appVersion;
+
+  /// How long [maybeRun] waits before asking again a server that has only just woken up. The backend
+  /// sleeps when idle (Render): the request that wakes it may get no answer in time, or find the data
+  /// not loaded yet (503, no check used) and the newest release not fetched yet (it is fetched in the
+  /// background, never waited on). All are there a little later, while two hours later the server would
+  /// be asleep again.
+  final Duration coldStartWait;
+
   bool _running = false;
+  Future<void>? _maybeRunning;
 
   static int compareVersions(String a, String b) {
     List<int> parts(String v) => v.split('.').map((x) => int.tryParse(x) ?? 0).toList();
@@ -108,8 +125,20 @@ class DailyCheckService extends ChangeNotifier {
   static Future<FontCatalog> storedFonts(Store store) async =>
       FontCatalog.decode(await store.getSetting(CheckKeys.fonts));
 
-  /// On opening the app or returning to it.
-  Future<void> maybeRun() async {
+  /// On opening the app or returning to it. One at a time: returning to the app while a check waits for
+  /// the server joins that one rather than starting a second.
+  Future<void> maybeRun() {
+    final running = _maybeRunning;
+    if (running != null) return running;
+    final run = _maybeRun();
+    _maybeRunning = run;
+    run.whenComplete(() {
+      if (identical(_maybeRunning, run)) _maybeRunning = null;
+    }).ignore();
+    return run;
+  }
+
+  Future<void> _maybeRun() async {
     // With an expired pass the check would only fail and burn retries; it resumes after signing in.
     if (!api.configured || auth.state != AuthState.signedIn) return;
     final today = '${TimeRules.today()}';
@@ -123,15 +152,30 @@ class DailyCheckService extends ChangeNotifier {
       if (DateTime.now().millisecondsSinceEpoch - at < Timing.dailyCheckRetryGap.inMilliseconds) return;
     }
     try {
-      await run();
+      var (_, outcome) = await _check();
+      // A server that has just woken up: ask again shortly rather than in two hours. Not ready uses
+      // none of the day's checks; an unknown newest release uses one more, once.
+      for (var i = 0; i < 2 && outcome == _Outcome.notReady; i++) {
+        await Future<void>.delayed(coldStartWait);
+        (_, outcome) = await _check();
+      }
+      if (outcome == _Outcome.latestUnknown) {
+        await Future<void>.delayed(coldStartWait);
+        (_, outcome) = await _check();
+      }
+      // Still not ready: one failure for the day's retries, not one per attempt.
+      if (outcome == _Outcome.notReady) await _noteFailure(today);
     } catch (_) {
       // The failure is recorded; tried again on a later launch.
     }
   }
 
   /// One check (also the manual one). Returns a message for the user.
-  Future<String> run() async {
-    if (_running) return '正在檢查中';
+  Future<String> run() async => (await _check()).$1;
+
+  /// One check: the message for the user, and how it went.
+  Future<(String, _Outcome)> _check() async {
+    if (_running) return ('正在檢查中', _Outcome.busy);
     _running = true;
     final today = '${TimeRules.today()}';
     try {
@@ -152,9 +196,8 @@ class DailyCheckService extends ChangeNotifier {
       }
       final latest = res['latest_version'];
       // Not known (GitHub unreachable, just restarted): keep what was known.
-      if (latest is String && RegExp(r'^\d+\.\d+\.\d+$').hasMatch(latest)) {
-        await store.setSetting(CheckKeys.latestVersion, latest);
-      }
+      final latestKnown = latest is String && RegExp(r'^\d+\.\d+\.\d+$').hasMatch(latest);
+      if (latestKnown) await store.setSetting(CheckKeys.latestVersion, latest);
       final announcement = (res['announcement'] as String? ?? '').trim();
       await store.setSetting(CheckKeys.announcement, announcement.isEmpty ? null : announcement);
       await store.setSetting(CheckKeys.lastOkDay, today);
@@ -167,14 +210,21 @@ class DailyCheckService extends ChangeNotifier {
       if (renewed is String && renewedExp is int) await auth.renewBackendToken(renewed, renewedExp);
       AppLog.info('check.ok', {'fonts_updated': fontsUpdated, 'force': res['force_update'] == true});
       notifyListeners();
+      final outcome = latestKnown ? _Outcome.ok : _Outcome.latestUnknown;
       final newer = await newVersion();
       final result = [
-        if (newer != null) '有新版本 $newer 可以下載' else 'App 已是最新版',
+        // Not「已是最新版」when the server couldn't say: that would be a guess.
+        if (newer != null)
+          '有新版本 $newer 可以下載'
+        else if (latestKnown)
+          'App 已是最新版'
+        else
+          '暫時無法確認有沒有新版本',
         fontsUpdated ? '已更新字體清單' : '字體清單已是最新',
       ].join('，');
       // Every check uses one of the day's checks; saying how many remain makes a repeated
       // 「已是最新」 visibly a new answer and warns before the last one is spent.
-      return left is int ? '$result（今天還可以檢查 $left 次）' : result;
+      return (left is int ? '$result（今天還可以檢查 $left 次）' : result, outcome);
     } on ApiError catch (e) {
       AppLog.warn('check.failed', {'status': e.status, 'code': e.code});
       if (e.isDailyLimit) {
@@ -182,16 +232,24 @@ class DailyCheckService extends ChangeNotifier {
         await store.setSetting(CheckKeys.failDay, today);
         await store.setSetting(CheckKeys.failCount, '${Timing.dailyCheckRetriesPerDay}');
         notifyListeners();
-        return '今天的檢查次數已經用完，明天會自動恢復';
+        return ('今天的檢查次數已經用完，明天會自動恢復', _Outcome.failed);
+      }
+      if (e.isNotReady) {
+        // Uses none of the day's checks; maybeRun asks again shortly and counts it only if that fails too.
+        return ('暫時無法檢查，請稍後再試', _Outcome.notReady);
+      }
+      if (e.status == 0 && e.code == 'network') {
+        // Likewise for no answer at all: a server still starting up can take longer than the request may.
+        return (e.message, _Outcome.notReady);
       }
       await _noteFailure(today);
-      return e.isNotReady ? '暫時無法檢查，請稍後再試' : e.message;
+      return (e.message, _Outcome.failed);
     } on NotSignedIn {
-      return auth.signedIn ? '登入已過期，請重新登入 Google 帳號' : '請先用 Google 帳號登入';
+      return (auth.signedIn ? '登入已過期，請重新登入 Google 帳號' : '請先用 Google 帳號登入', _Outcome.failed);
     } catch (e, st) {
       AppLog.error('check.error', e, st);
       await _noteFailure(today);
-      return '檢查失敗，請稍後再試';
+      return ('檢查失敗，請稍後再試', _Outcome.failed);
     } finally {
       _running = false;
     }
