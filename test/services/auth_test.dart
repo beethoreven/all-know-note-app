@@ -1,5 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
+import 'package:all_know_note/services/api_client.dart';
+import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 import 'package:all_know_note/data/database.dart';
 import 'package:all_know_note/data/store.dart';
@@ -71,13 +77,27 @@ class _FakePlatform extends GoogleSignInPlatform with MockPlatformInterfaceMixin
 
 /// 登入一次就記住:開 App 不請系統「自動登入」(那會在系統不肯時跳出選帳號畫面)。
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   late _MemoryStorage storage;
   late _FakePlatform platform;
+
+  /// The phone's folder that Android leaves out of its backup (noBackupFilesDir), as the native side
+  /// tells it; a test can swap it for an empty one to play a new phone restored from the backup.
+  late Directory noBackup;
+  const channel = MethodChannel('tw.com.tutorarthur.allknownote/diagnostics');
+  final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
 
   setUp(() {
     storage = _MemoryStorage();
     platform = _FakePlatform();
     GoogleSignInPlatform.instance = platform;
+    noBackup = Directory.systemTemp.createTempSync('akn_nobackup_');
+    messenger.setMockMethodCallHandler(channel, (call) async => call.method == 'noBackupDir' ? noBackup.path : null);
+  });
+
+  tearDown(() {
+    messenger.setMockMethodCallHandler(channel, null);
+    if (noBackup.existsSync()) noBackup.deleteSync(recursive: true);
   });
 
   Future<AuthService> restored({String? token, DateTime? expiry}) async {
@@ -219,6 +239,16 @@ void main() {
     expect(await auth.backendToken(), 'akn1.renewed');
   });
 
+  test('每日檢查等待中換了帳號:帶回來的新通行證是前一個帳號的,不換上', () async {
+    final auth = await restored(token: 'akn1.mine', expiry: DateTime.now().toUtc().add(const Duration(days: 100)));
+    await auth.renewBackendToken(
+      'akn1.someone-else',
+      DateTime.now().toUtc().add(const Duration(days: 180)).millisecondsSinceEpoch ~/ 1000,
+      forSub: 'another-account',
+    );
+    expect(await auth.backendToken(), 'akn1.mine');
+  });
+
   test('登出:帳號與通行證都清掉', () async {
     final auth = await restored(token: 'akn1.a.b', expiry: DateTime.now().toUtc().add(const Duration(days: 100)));
     await auth.signOut();
@@ -264,4 +294,191 @@ void main() {
     expect(await store.getSetting('auth_user'), isNull);
     expect(await store.getSetting('auth_app_token'), isNull);
   });
+
+  group('通行證不進 Android 的備份與換機轉移(files/db/ 會備份)', () {
+    late Store store;
+    setUp(() {
+      store = Store(AppDb(NativeDatabase.memory()), filesDir: Directory('${noBackup.path}_files'));
+    });
+    tearDown(() => store.db.close());
+
+    String inDays(int days) =>
+        '${DateTime.now().toUtc().add(Duration(days: days)).millisecondsSinceEpoch ~/ 1000}';
+    const user = '{"sub":"u1","email":"me@example.com","name":null,"photo":null}';
+
+    test('重開 App 仍是登入狀態；通行證不在資料庫裡；還原到新手機要重新登入', () async {
+      final first = StoreAuthStorage(store);
+      await first.write('auth_user', user);
+      await first.write('auth_app_token', 'akn1.x.y');
+      await first.write('auth_app_token_exp', inDays(100));
+      expect(await store.getSetting('auth_app_token'), isNull, reason: '資料庫會跟著雲端備份到別支手機');
+      expect(await store.getSetting('auth_app_token_exp'), isNull);
+      expect(await store.getSetting('auth_user'), isNotNull, reason: '記住的帳號照樣備份,新手機知道是誰');
+
+      // 重開:同一個資料庫、同一支手機,全新的服務。
+      final again = AuthService(StoreAuthStorage(store))..exchange = neverCalled();
+      await again.init();
+      expect(again.state, AuthState.signedIn);
+      expect(await again.backendToken(), 'akn1.x.y');
+      expect(platform.lightweightCalls, 0);
+
+      // 新手機:資料庫從備份還原,不備份的資料夾是空的。
+      noBackup = Directory.systemTemp.createTempSync('akn_nobackup_new_');
+      final restoredPhone = AuthService(StoreAuthStorage(store))..exchange = neverCalled();
+      await restoredPhone.init();
+      expect(restoredPhone.state, AuthState.sessionExpired, reason: '帳號記得,但要按一次登入才拿得到通行證');
+      expect(platform.lightweightCalls, 0);
+    });
+
+    test('同時寫入(401 丟掉舊的、同時換上新的)也不會讓檔案跟手上的不一致', () async {
+      final storage = StoreAuthStorage(store);
+      await storage.write('auth_user', user);
+      await Future.wait([
+        storage.write('auth_app_token', null),
+        storage.write('auth_app_token_exp', null),
+        storage.write('auth_app_token', 'akn1.new'),
+        storage.write('auth_app_token_exp', inDays(180)),
+      ]);
+      final again = AuthService(StoreAuthStorage(store))..exchange = neverCalled();
+      await again.init();
+      expect(await again.backendToken(), 'akn1.new');
+    });
+
+    test('舊版升級上來不會被登出:資料庫裡的通行證搬到不備份的地方', () async {
+      // 舊版把通行證跟帳號一起存在資料庫的設定表。
+      await store.setSetting('auth_user', user);
+      await store.setSetting('auth_app_token', 'akn1.old');
+      await store.setSetting('auth_app_token_exp', inDays(100));
+
+      final upgraded = AuthService(StoreAuthStorage(store))..exchange = neverCalled();
+      await upgraded.init();
+      expect(upgraded.state, AuthState.signedIn);
+      expect(await upgraded.backendToken(), 'akn1.old');
+      expect(await store.getSetting('auth_app_token'), isNull, reason: '搬走之後下一次備份就沒有它');
+      expect(await store.getSetting('auth_app_token_exp'), isNull);
+
+      final next = AuthService(StoreAuthStorage(store))..exchange = neverCalled();
+      await next.init();
+      expect(next.state, AuthState.signedIn);
+      expect(await next.backendToken(), 'akn1.old');
+
+      await next.signOut();
+      final afterSignOut = AuthService(StoreAuthStorage(store));
+      await afterSignOut.init();
+      expect(afterSignOut.state, AuthState.signedOut);
+      expect(await StoreAuthStorage(store).read('auth_app_token'), isNull);
+    });
+
+    test('搬移時檔案裡已經有通行證(較新的):不被資料庫裡的舊值蓋掉;只剩一半的舊值也不搬', () async {
+      final storage = StoreAuthStorage(store);
+      await storage.write('auth_user', user);
+      await storage.writeAll({'auth_app_token': 'akn1.new', 'auth_app_token_exp': inDays(100)});
+      // 從 0.1.7 以前的備份還原的設定表,或搬到一半被關掉留下的。
+      await store.setSetting('auth_app_token', 'akn1.old');
+      final again = AuthService(StoreAuthStorage(store))..exchange = neverCalled();
+      await again.init();
+      expect(await again.backendToken(), 'akn1.new');
+      expect(await store.getSetting('auth_app_token'), isNull, reason: '舊值照樣從會備份的地方拿掉');
+
+      await again.signOut();
+      await store.setSetting('auth_user', user);
+      await store.setSetting('auth_app_token_exp', inDays(100)); // 只剩到期日
+      final half = AuthService(StoreAuthStorage(store))..exchange = neverCalled();
+      await half.init();
+      expect(half.state, AuthState.sessionExpired);
+      expect(await store.getSetting('auth_app_token_exp'), isNull);
+    });
+
+    test('通行證和到期日一次寫入:中途被關掉不會只留一半', () async {
+      final storage = _CountingStorage(StoreAuthStorage(store));
+      await storage.write('auth_user', user);
+      final auth = AuthService(storage)..exchange = neverCalled();
+      await auth.init();
+      storage.writes.clear();
+      await auth.renewBackendToken('akn1.r', int.parse(inDays(100)));
+      expect(storage.writes, [
+        {'auth_app_token': 'akn1.r', 'auth_app_token_exp': inDays(100)},
+      ]);
+      final m = jsonDecode(File('${noBackup.path}/${StoreAuthStorage.fileName}').readAsStringSync()) as Map;
+      expect((m['auth_app_token'], m['auth_app_token_exp']), ('akn1.r', inDays(100)));
+    });
+
+    test('登出時檔案寫不進去:照樣變成未登入', () async {
+      final storage = StoreAuthStorage(store);
+      await storage.write('auth_user', user);
+      await storage.writeAll({'auth_app_token': 'akn1.x', 'auth_app_token_exp': inDays(100)});
+      final auth = AuthService(StoreAuthStorage(store))..exchange = neverCalled();
+      await auth.init();
+      // 檔案換成資料夾:寫入(改名)一定失敗。
+      final file = File('${noBackup.path}/${StoreAuthStorage.fileName}');
+      file.deleteSync();
+      Directory('${file.path}.tmp').createSync();
+      await auth.signOut();
+      expect(auth.state, AuthState.signedOut);
+      expect(await store.getSetting('auth_user'), isNull);
+    });
+  });
+
+  test('401 晚回來、通行證已經換新:只丟送出去的那張,新的留著並拿來重送', () async {
+    final auth = await restored(token: 'akn1.old', expiry: DateTime.now().toUtc().add(const Duration(days: 100)));
+    auth.exchange = neverCalled();
+    final answer = Completer<void>();
+    final sent = <String?>[];
+    final api = ApiClient(
+      baseUrl: 'https://backend.test/all-know-note',
+      client: MockClient((req) async {
+        sent.add(req.headers['Authorization']);
+        if (sent.length == 1) {
+          await answer.future;
+          return http.Response('{"code":"invalid_token","error":"x"}', 401);
+        }
+        return http.Response('{"id":"f1"}', 200);
+      }),
+    )..auth = auth;
+    final call = api.feedback({'id': 'f1'});
+    await pumpEventQueue();
+    // 同時,每日檢查拿到一張新的。
+    await auth.renewBackendToken('akn1.new', DateTime.now().toUtc().add(const Duration(days: 180)).millisecondsSinceEpoch ~/ 1000);
+    answer.complete();
+    expect(await call, {'id': 'f1'});
+    expect(sent, ['Bearer akn1.old', 'Bearer akn1.new']);
+    expect(auth.state, AuthState.signedIn);
+    expect(storage.values['auth_app_token'], 'akn1.new');
+  });
+
+  test('401 拒絕的就是手上這張:丟掉', () async {
+    final auth = await restored(token: 'akn1.bad', expiry: DateTime.now().toUtc().add(const Duration(days: 100)));
+    auth.exchange = neverCalled();
+    final api = ApiClient(
+      baseUrl: 'https://backend.test/all-know-note',
+      client: MockClient((req) async => http.Response('{"code":"invalid_token","error":"x"}', 401)),
+    )..auth = auth;
+    await expectLater(api.feedback({'id': 'f1'}), throwsA(isA<NotSignedIn>()));
+    expect(storage.values.containsKey('auth_app_token'), isFalse);
+    expect(auth.state, AuthState.sessionExpired);
+  });
 }
+
+/// Notes every write, each as the values it carried at once.
+class _CountingStorage implements AuthStorage, AuthStorageAllAtOnce {
+  _CountingStorage(this.inner);
+
+  final StoreAuthStorage inner;
+  final writes = <Map<String, String?>>[];
+
+  @override
+  Future<String?> read(String key) => inner.read(key);
+
+  @override
+  Future<void> write(String key, String? value) {
+    writes.add({key: value});
+    return inner.write(key, value);
+  }
+
+  @override
+  Future<void> writeAll(Map<String, String?> values) {
+    writes.add(Map.of(values));
+    return inner.writeAll(values);
+  }
+}
+

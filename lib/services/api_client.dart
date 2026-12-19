@@ -92,7 +92,8 @@ class ApiClient {
     if (resp.statusCode == 401 && !retried) {
       // The pass was refused: drop it and try once more (exchanged again if this launch's Google ID
       // token is still fresh; otherwise backendToken throws NotSignedIn and the user signs in again).
-      await a.invalidateBackendToken();
+      // Only the pass this request carried: one renewed while it was under way is not the refused one.
+      await a.invalidateBackendToken(token);
       return _post(path, body, retried: true);
     }
     Map<String, dynamic> json;
