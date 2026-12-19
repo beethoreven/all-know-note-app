@@ -51,6 +51,10 @@ class NotePage extends ConsumerStatefulWidget {
   final String? notebookId;
   final DraftRow? resume;
 
+  /// How many times the draft timer has read what is being written (for tests: not when nothing changed).
+  @visibleForTesting
+  static int draftReads = 0;
+
   @override
   ConsumerState<NotePage> createState() => _NotePageState();
 }
@@ -84,6 +88,15 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
   String _baseBody = NoteBody.empty;
   String? _baseRev;
   String? _lastDraftSig;
+
+  /// Something may have changed since the draft timer last looked. The timer reads (serializes) the whole
+  /// body only then: the 3 seconds of the spec stay, an open note nobody types in costs nothing.
+  bool _draftDirty = false;
+  StreamSubscription<DocChange>? _bodyChanges;
+  String _titleSeen = '';
+
+  /// The app is in the background: no draft timer then (the draft was written on leaving).
+  bool _away = false;
   late String _newKey = widget.resume?.key ?? Store.newDraftKey();
 
   bool get _editing => _mode != _Mode.view;
@@ -94,7 +107,17 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    final now = WidgetsBinding.instance.lifecycleState;
+    _away = now == AppLifecycleState.hidden || now == AppLifecycleState.paused;
+    _title.addListener(_titleChanged);
     _load();
+  }
+
+  void _titleChanged() {
+    // The listener also hears the cursor move; only a new text counts.
+    if (_title.text == _titleSeen) return;
+    _titleSeen = _title.text;
+    _draftDirty = true;
   }
 
   @override
@@ -103,6 +126,7 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
     _draftTimer?.cancel();
     _watch?.cancel();
     _typing?.cancel();
+    _bodyChanges?.cancel();
     _body?.dispose();
     _title.dispose();
     _focus.dispose();
@@ -112,8 +136,22 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // Leaving the app (home button, a phone call): write the draft now rather than in 3 seconds.
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) _writeDraft();
+    switch (state) {
+      case AppLifecycleState.inactive:
+        // Leaving the app (home button, a phone call): write the draft now rather than in 3 seconds.
+        _writeDraft();
+      case AppLifecycleState.hidden || AppLifecycleState.paused:
+        _writeDraft();
+        // Nothing is typed in the background: no timer until the app is back.
+        _away = true;
+        _draftTimer?.cancel();
+        _draftTimer = null;
+      case AppLifecycleState.resumed:
+        _away = false;
+        if (_draftTimer == null) _startDraftTimer();
+      case AppLifecycleState.detached:
+        break;
+    }
   }
 
   // ── Fonts ────────────────────────────────────────
@@ -262,14 +300,22 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
         readOnly: mode == _Mode.view,
         onPictureDropped: () => toast(context, '貼上的圖片沒有加入，請用工具列的「加上圖片或 GIF」', duration: const Duration(seconds: 4)));
     _watchTyping(_body!);
+    // Every change of the text, typed or not (a picture added, a format applied).
+    _bodyChanges?.cancel();
+    _bodyChanges = _body!.document.changes.listen((_) => _draftDirty = true);
     _baseTitle = mode == _Mode.create ? '' : _saved!.title;
     // As the editor writes it: a body from elsewhere may be the same text written another way.
     _baseBody = mode == _Mode.create ? NoteBody.empty : _normal(_saved!.body);
     _baseRev = mode == _Mode.create ? null : baseRev ?? _saved!.contentRev;
     _lastDraftSig = null;
-    _draftTimer?.cancel();
-    if (mode != _Mode.view) _draftTimer = Timer.periodic(Timing.draftSaveInterval, (_) => _writeDraft());
+    _draftDirty = true;
+    _startDraftTimer();
     if (mounted) setState(() {});
+  }
+
+  void _startDraftTimer() {
+    _draftTimer?.cancel();
+    _draftTimer = _editing && !_away ? Timer.periodic(Timing.draftSaveInterval, (_) => _writeDraft()) : null;
   }
 
   static String _normal(String body) {
@@ -291,7 +337,9 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
   }
 
   Future<void> _writeDraft() async {
-    if (!_editing || _body == null || _saving) return;
+    if (!_editing || _body == null || _saving || !_draftDirty) return;
+    _draftDirty = false;
+    NotePage.draftReads++;
     final key = _draftKey, body = _bodyNow;
     final sig = '$_notebookId|${_title.text}|$body';
     if (sig == _lastDraftSig) return;
@@ -394,6 +442,7 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
         title: _mode == _Mode.create ? '存到哪一本？' : '搬到哪一本？', current: _saved?.notebookId ?? _notebookId);
     if (to == null || !mounted) return;
     setState(() => _notebookId = to.id);
+    _draftDirty = true;
     if (_saved case final note?) {
       await _store.moveNotes([note.id], to.id);
       _syncSoon();

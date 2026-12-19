@@ -1,6 +1,7 @@
 import 'package:all_know_note/core/time.dart';
 import 'package:all_know_note/domain/note.dart';
 import 'package:all_know_note/domain/note_filter.dart';
+import 'package:all_know_note/ui/editor/note_page.dart';
 import 'package:all_know_note/ui/editor/toolbar.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -60,6 +61,54 @@ void main() {
     await tap(tester, '放棄');
     expect(find.text('小明的筆記'), findsOneWidget);
     expect(await tester.runAsync(store.drafts), isEmpty);
+  });
+
+  appTest('what is being written is kept as a draft every 3 seconds, but no timer runs while the app is away',
+      (tester) async {
+    final store = await pumpApp(tester);
+    await tap(tester, find.byTooltip('新增筆記'));
+    await tester.enterText(titleField(), '第一句');
+    await tester.pump(const Duration(seconds: 3));
+    await settle(tester);
+    Future<String> drafted() async => (await tester.runAsync(store.drafts))!.single.title;
+    expect(await drafted(), '第一句');
+
+    void lifecycle(List<AppLifecycleState> states) {
+      for (final state in states) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+    }
+
+    lifecycle([AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused]);
+    await settle(tester);
+    // Something that changes the text while away (here typed by the test) waits for the return.
+    await tester.enterText(titleField(), '第二句');
+    await tester.pump(const Duration(seconds: 10));
+    await settle(tester);
+    expect(await drafted(), '第一句', reason: 'the draft timer is stopped while the app is in the background');
+
+    lifecycle([AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed]);
+    await tester.pump(const Duration(seconds: 3));
+    await settle(tester);
+    expect(await drafted(), '第二句', reason: 'back in the app, within the 3 seconds again');
+  });
+
+  appTest('an open note nobody types in is not read again and again for the draft', (tester) async {
+    final store = await pumpApp(tester);
+    await tap(tester, find.byTooltip('新增筆記'));
+    await tester.enterText(titleField(), '寫好了');
+    await tester.pump(const Duration(seconds: 3));
+    await settle(tester);
+    expect((await tester.runAsync(store.drafts))!.single.title, '寫好了');
+    final reads = NotePage.draftReads;
+    await tester.pump(const Duration(seconds: 30));
+    await settle(tester);
+    expect(NotePage.draftReads, reads, reason: 'nothing changed: the whole note is not serialized every 3 seconds');
+    await tester.enterText(titleField(), '寫好了。');
+    await tester.pump(const Duration(seconds: 3));
+    await settle(tester);
+    expect(NotePage.draftReads, reads + 1);
+    expect((await tester.runAsync(store.drafts))!.single.title, '寫好了。');
   });
 
   appTest('a note the app was closed over is offered again, and goes on where it was', (tester) async {
