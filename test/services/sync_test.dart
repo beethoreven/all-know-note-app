@@ -726,6 +726,31 @@ void main() {
       expect(await a.store.getSetting(SyncKeys.folderTrashed), isNull);
     });
 
+    test('the folder put in the trash between passes, six images going up at once: no new folder in that pass', () async {
+      await a.put(image);
+      await a.write('一', bodyOf([embed(image)]));
+      await a.sync.setNotesOn(true, media: true);
+      cloud.trashedFolders.add('folder:全知筆記/圖片');
+      final more = [for (var i = 0; i < 6; i++) MediaFile(uid(30 + i), MediaKind.image, 'jpg', bytes: 5)];
+      for (final f in more) {
+        await a.put(f);
+      }
+      await a.write('六張', bodyOf([for (final f in more) embed(f)]));
+      // The first one finds the folder in the trash; the others look for the folder only after that.
+      var first = true;
+      cloud.beforeFind = (name) async {
+        if (first) {
+          first = false;
+          return;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      };
+      await a.sync.syncNow();
+      cloud.beforeFind = null;
+      expect(a.sync.lastError, contains('垃圾桶'));
+      expect(cloud.folders.where((f) => f.endsWith('(new)')), isEmpty, reason: 'the user decides first');
+    });
+
     test('a remembered folder deleted for good meanwhile: looked up again in the same pass, which goes on', () async {
       await a.put(image);
       await a.write('一', bodyOf([embed(image)]));

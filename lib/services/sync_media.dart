@@ -94,6 +94,7 @@ extension SyncMedia on SyncEngine {
   /// whether it goes (not while the switch is being turned off, see [_switchingOff]). What only a draft
   /// uses stays on the phone.
   Future<void> _uploadMedia(CloudStore cloud, {required bool free}) async {
+    _folderInTrash = false;
     await _lookAtTrashedFolder(cloud);
     await store.recordLocalFiles();
     final used = await store.filesInUse();
@@ -166,6 +167,9 @@ extension SyncMedia on SyncEngine {
       if (free) await _freeLocal(f, there.md5);
       return false;
     }
+    // Found in the trash by another upload of this pass: none of the others looks for (and makes) a new
+    // folder before the user has had a say.
+    if (_folderInTrash) throw const CloudError('folder_trashed', _folderTrashed);
     final path = SyncEngine.folderOf(f.kind);
     final key = path.join('/');
     final cached = _folders[key];
@@ -185,6 +189,7 @@ extension SyncMedia on SyncEngine {
       // The folder went to the trash while this pass was running, and everything put into it with it.
       // The pass ends here; the next one looks for the folder again and makes a new one. The user is told
       // until they take the folder out or empty the trash: only they decide about what is in it.
+      _folderInTrash = true;
       _folders.remove(key);
       await store.setSetting(SyncKeys.folderTrashed, uploaded.id);
       throw const CloudError('folder_trashed', _folderTrashed);

@@ -170,6 +170,9 @@ class SyncEngine extends ChangeNotifier {
   /// when the folder turns out to be in the trash or deleted, and with another account.
   final Map<String, String> _folders = {};
 
+  /// This pass found the app's Drive folder in the trash (_SyncMedia._upload).
+  bool _folderInTrash = false;
+
   /// The profile file as last read or written (its id and version) with what this phone had then: the
   /// same again needs no download (_SyncNotes._syncProfile).
   String? _profileKnown;

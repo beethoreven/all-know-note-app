@@ -215,9 +215,13 @@ class FakeCloud implements CloudStore {
     return files.containsKey(fileId) ? _told(fileId) : null;
   }
 
+  /// Looking a file up by name waits for this (when set): lets a test hold some uploads back.
+  Future<void> Function(String name)? beforeFind;
+
   @override
   Future<CloudFile?> findByName(String name) async {
     _check();
+    await beforeFind?.call(name);
     for (final e in files.entries) {
       if (e.value.appData || e.value.name != name) continue;
       final found = _told(e.key);
