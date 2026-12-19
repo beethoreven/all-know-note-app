@@ -10,6 +10,7 @@ import 'package:http/testing.dart';
 import 'package:all_know_note/data/database.dart';
 import 'package:all_know_note/data/store.dart';
 import 'package:all_know_note/state/providers.dart';
+import 'package:all_know_note/ui/shell.dart' show signInMessage;
 import 'package:drift/native.dart';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -241,6 +242,17 @@ void main() {
     expect(auth.state, AuthState.sessionExpired);
     expect(told, greaterThan(0));
     expect(platform.lightweightCalls, 0);
+  });
+
+  test('登出所有裝置之後拿到舊的 Google 憑證:原因一路帶出來,登入畫面說明要再按一次', () async {
+    final auth = await restored();
+    auth.debugSetIdToken('old-google-token', DateTime.now().toUtc().add(const Duration(minutes: 50)));
+    auth.exchange = (idToken) async => throw const SessionRefused(SessionRefused.signedOutEverywhere);
+    final error = await auth.backendToken().then<Object?>((_) => null, onError: (Object e) => e);
+    expect(error, isA<SessionRefused>().having((e) => e.code, 'code', SessionRefused.signedOutEverywhere));
+    expect(error, isA<NotSignedIn>(), reason: 'whoever asked for a pass handles it as before');
+    expect(signInMessage(error!), contains('剛登出所有裝置'));
+    expect(signInMessage(const SessionRefused('invalid_token')), isNot(contains('登出所有裝置')));
   });
 
   test('每日檢查附的新通行證會換上', () async {

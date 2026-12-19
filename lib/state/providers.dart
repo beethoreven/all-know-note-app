@@ -280,7 +280,7 @@ AuthService createAuthService(Store store, {ApiClient? api, String? noBackupDir}
             try {
               return await client.createSession(idToken);
             } on ApiError catch (e) {
-              if (e.status == 401) throw const SessionRefused();
+              if (e.status == 401) throw SessionRefused(e.code);
               rethrow;
             }
           }

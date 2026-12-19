@@ -56,9 +56,15 @@ typedef SessionExchange = Future<({String token, int expiresAt})> Function(Strin
 
 /// Where the sign-in is remembered (the app: StoreAuthStorage, the account in Store's settings table and the
 /// pass in a file Android doesn't back up; tests use memory).
-/// The backend refused the Google ID token it was given for a pass ([AuthService.exchange]).
-class SessionRefused implements Exception {
-  const SessionRefused();
+/// The backend refused the Google ID token it was given for a pass ([AuthService.exchange]). Still a
+/// [NotSignedIn] to whoever asked for a pass; [code] says why (`signed_out_everywhere`: the token was
+/// issued before the account was signed out of all devices).
+class SessionRefused extends NotSignedIn {
+  const SessionRefused([this.code]);
+
+  final String? code;
+
+  static const signedOutEverywhere = 'signed_out_everywhere';
 }
 
 abstract class AuthStorage {
@@ -199,7 +205,17 @@ class AuthService extends ChangeNotifier {
     AppLog.info('auth.signed_in');
     try {
       await _exchange();
+    } on SessionRefused {
+      // The backend won't take this ID token (Google handed out one from before a sign-out of all devices).
+      // Google's own sign-in is dropped too, so that the next 登入 gets a new token; this one isn't a sign-in.
+      try {
+        await _signIn.signOut();
+      } catch (e) {
+        AppLog.warn('auth.signout_failed', {'type': e.runtimeType.toString()});
+      }
+      rethrow;
     } catch (e) {
+      // Not reachable now (no network, server asleep): signed in all the same, the pass is traded later.
       AppLog.warn('auth.exchange_failed', {'type': e.runtimeType.toString()});
     }
     return user;
@@ -263,14 +279,14 @@ class AuthService extends ChangeNotifier {
     final ({String token, int expiresAt}) result;
     try {
       result = await fn(idToken);
-    } on SessionRefused {
+    } on SessionRefused catch (e) {
       // This launch's Google ID token won't do any more (the account was signed out of all devices after it
       // was issued): without it the state is 「登入已過期」, not signed in with every request failing.
       _idToken = null;
       _idTokenExpiry = null;
-      AppLog.warn('auth.id_token_refused');
+      AppLog.warn('auth.id_token_refused', {'code': e.code});
       notifyListeners();
-      throw const NotSignedIn();
+      rethrow;
     }
     await _saveAppToken(result.token, result.expiresAt);
     AppLog.info('auth.session_created');
