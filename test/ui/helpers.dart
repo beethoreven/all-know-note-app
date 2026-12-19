@@ -70,6 +70,7 @@ Future<Store> pumpApp(
   List<Override> overrides = const [],
   Map<String, String> settings = const {},
   Size size = const Size(1080, 2400),
+  ApiClient Function(AuthService auth)? api,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 3;
@@ -94,7 +95,7 @@ Future<Store> pumpApp(
         authServiceProvider.overrideWithValue(auth),
         diagnosticsProvider.overrideWithValue(Diagnostics(store)..noBackupDir = dir.path),
         // No backend in UI tests: the daily check and feedback stay off the network.
-        apiClientProvider.overrideWithValue(ApiClient(baseUrl: '')),
+        apiClientProvider.overrideWithValue(api?.call(auth) ?? ApiClient(baseUrl: '')),
         reminderServiceProvider.overrideWith((ref) {
           final reminders = ReminderService(store, platform: notifications);
           ref.onDispose(reminders.dispose);

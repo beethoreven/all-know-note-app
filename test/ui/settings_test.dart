@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:all_know_note/domain/note.dart';
+import 'package:all_know_note/services/api_client.dart';
 import 'package:all_know_note/services/daily_check.dart';
 import 'package:all_know_note/services/font_manager.dart';
 import 'package:all_know_note/services/sync_engine.dart';
@@ -10,6 +11,8 @@ import 'package:all_know_note/state/providers.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
 
 import '../services/fake_cloud.dart';
@@ -80,6 +83,49 @@ void main() {
       expect(find.textContaining('要登出嗎？手機上的筆記會保留。'), findsOneWidget);
       expect(find.textContaining('要再登入才能下載來看'), on ? findsOneWidget : findsNothing);
       await tap(tester, '取消');
+    });
+  }
+
+  for (final answer in [200, 500]) {
+    appTest('登出所有裝置 ${answer == 200 ? 'signs this phone out once the backend has done it' : 'that fails changes nothing here'}',
+        (tester) async {
+      final asked = <String>[];
+      final store = await pumpApp(tester,
+          signedIn: true,
+          before: (s) => StoreAuthStorage(s, passDir: dir.path).writeAll({
+                'auth_app_token': 'akn1.mine',
+                'auth_app_token_exp': '${DateTime(2100).millisecondsSinceEpoch ~/ 1000}',
+              }),
+          api: (auth) => ApiClient(
+              baseUrl: 'https://backend.test/all-know-note',
+              client: MockClient((req) async {
+                // The daily check on opening the app: not this test's.
+                if (!req.url.path.endsWith('/revoke-all')) return http.Response('{"code":"x","error":"x"}', 404);
+                asked.add('${req.url.path} ${req.headers['Authorization']}');
+                return answer == 200
+                    ? http.Response('{"status":"ok"}', 200)
+                    : http.Response.bytes(utf8.encode('{"code":"x","error":"伺服器忙"}'), 500);
+              }))
+            ..auth = auth);
+      await tap(tester, find.byType(CircleAvatar));
+      await tap(tester, '登出所有裝置');
+      expect(find.textContaining('每一支手機（包括這支）都要重新登入'), findsOneWidget);
+      await tester.tap(find.widgetWithText(FilledButton, '登出所有裝置'));
+      for (var i = 0; i < 20; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(asked, contains('/all-know-note/api/v1/session/revoke-all Bearer akn1.mine'));
+      final user = await tester.runAsync(() => store.getSetting('auth_user'));
+      if (answer == 200) {
+        expect(user, isNull);
+        expect(find.text('已登出所有裝置'), findsOneWidget);
+      } else {
+        expect(user, isNotNull, reason: 'the other phones are still signed in, so this one stays too');
+        expect(find.textContaining('沒有登出：伺服器忙'), findsOneWidget);
+      }
+      await tester.pump(const Duration(seconds: 6));
+      await settle(tester);
     });
   }
 

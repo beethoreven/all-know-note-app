@@ -115,4 +115,7 @@ class ApiClient {
       '/api/v1/check', {'app_version': appVersion, 'platform': Platform.isIOS ? 'ios' : 'android', 'fonts_version': fontsVersion});
 
   Future<Map<String, dynamic>> feedback(Map<String, Object?> body) => _post('/api/v1/feedback', body);
+
+  /// 登出所有裝置: every pass this account was given before now stops working, this phone's included.
+  Future<void> revokeAllSessions() => _post('/api/v1/session/revoke-all', const <String, Object?>{});
 }
