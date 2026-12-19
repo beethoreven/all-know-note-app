@@ -403,20 +403,23 @@ void main() {
       expect((m['auth_app_token'], m['auth_app_token_exp']), ('akn1.r', inDays(100)));
     });
 
-    test('登出時檔案寫不進去:照樣變成未登入', () async {
-      final storage = StoreAuthStorage(store);
+    test('登出時通行證寫不進去:照樣變成未登入,其他清理也照做', () async {
+      final storage = _FailingPassStorage(StoreAuthStorage(store));
       await storage.write('auth_user', user);
-      await storage.writeAll({'auth_app_token': 'akn1.x', 'auth_app_token_exp': inDays(100)});
-      final auth = AuthService(StoreAuthStorage(store))..exchange = neverCalled();
+      await storage.inner.writeAll({'auth_app_token': 'akn1.x', 'auth_app_token_exp': inDays(100)});
+      var cleaned = false;
+      final auth = AuthService(storage)
+        ..exchange = neverCalled()
+        ..onSignedOut = () async => cleaned = true;
       await auth.init();
-      // 檔案換成資料夾:寫入(改名)一定失敗。
-      final file = File('${noBackup.path}/${StoreAuthStorage.fileName}');
-      file.deleteSync();
-      Directory('${file.path}.tmp').createSync();
+      expect(auth.state, AuthState.signedIn);
+      storage.failing = true;
       await auth.signOut();
       expect(auth.state, AuthState.signedOut);
       expect(await store.getSetting('auth_user'), isNull);
+      expect(cleaned, isTrue, reason: 'the unsent feedback is dropped all the same');
     });
+
   });
 
   test('401 晚回來、通行證已經換新:只丟送出去的那張,新的留著並拿來重送', () async {
@@ -478,6 +481,28 @@ class _CountingStorage implements AuthStorage, AuthStorageAllAtOnce {
   @override
   Future<void> writeAll(Map<String, String?> values) {
     writes.add(Map.of(values));
+    return inner.writeAll(values);
+  }
+}
+
+/// Fails every write of the pass once [failing] is set, as a file that can't be written does.
+class _FailingPassStorage implements AuthStorage, AuthStorageAllAtOnce {
+  _FailingPassStorage(this.inner);
+
+  final StoreAuthStorage inner;
+  bool failing = false;
+
+  @override
+  Future<String?> read(String key) => inner.read(key);
+
+  @override
+  Future<void> write(String key, String? value) => writeAll({key: value});
+
+  @override
+  Future<void> writeAll(Map<String, String?> values) async {
+    if (failing && values.keys.any((k) => k.startsWith('auth_app_token'))) {
+      throw const FileSystemException('no room');
+    }
     return inner.writeAll(values);
   }
 }
