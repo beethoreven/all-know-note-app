@@ -230,6 +230,19 @@ void main() {
     });
   });
 
+  test('登出所有裝置之後,這次登入的 Google ID Token 也換不到通行證:變成「登入已過期」,不是停在已登入卻每個請求都失敗', () async {
+    final auth = await restored();
+    auth.debugSetIdToken('google-id-token', DateTime.now().toUtc().add(const Duration(minutes: 50)));
+    auth.exchange = (idToken) async => throw const SessionRefused();
+    expect(auth.state, AuthState.signedIn, reason: 'the ID token still looks usable');
+    var told = 0;
+    auth.addListener(() => told++);
+    await expectLater(auth.backendToken(), throwsA(isA<NotSignedIn>()));
+    expect(auth.state, AuthState.sessionExpired);
+    expect(told, greaterThan(0));
+    expect(platform.lightweightCalls, 0);
+  });
+
   test('每日檢查附的新通行證會換上', () async {
     final auth = await restored(token: 'akn1.old', expiry: DateTime.now().toUtc().add(const Duration(days: 100)));
     await auth.renewBackendToken(

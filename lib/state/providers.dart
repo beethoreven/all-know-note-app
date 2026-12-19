@@ -275,7 +275,16 @@ class StoreAuthStorage implements AuthStorage, AuthStorageAllAtOnce {
 AuthService createAuthService(Store store, {ApiClient? api, String? noBackupDir}) {
   final client = api ?? ApiClient();
   return AuthService(StoreAuthStorage(store, passDir: noBackupDir))
-    ..exchange = client.configured ? client.createSession : null
+    ..exchange = client.configured
+        ? (idToken) async {
+            try {
+              return await client.createSession(idToken);
+            } on ApiError catch (e) {
+              if (e.status == 401) throw const SessionRefused();
+              rethrow;
+            }
+          }
+        : null
     ..onSignedOut = () async => FeedbackService.dropQueue(noBackupDir ?? await PlatformInfo.noBackupDir());
 }
 

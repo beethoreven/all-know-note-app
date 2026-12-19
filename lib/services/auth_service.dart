@@ -56,6 +56,11 @@ typedef SessionExchange = Future<({String token, int expiresAt})> Function(Strin
 
 /// Where the sign-in is remembered (the app: StoreAuthStorage, the account in Store's settings table and the
 /// pass in a file Android doesn't back up; tests use memory).
+/// The backend refused the Google ID token it was given for a pass ([AuthService.exchange]).
+class SessionRefused implements Exception {
+  const SessionRefused();
+}
+
 abstract class AuthStorage {
   Future<String?> read(String key);
   Future<void> write(String key, String? value);
@@ -255,7 +260,18 @@ class AuthService extends ChangeNotifier {
     final idToken = _usableIdToken;
     final fn = exchange;
     if (idToken == null || fn == null) throw const NotSignedIn();
-    final result = await fn(idToken);
+    final ({String token, int expiresAt}) result;
+    try {
+      result = await fn(idToken);
+    } on SessionRefused {
+      // This launch's Google ID token won't do any more (the account was signed out of all devices after it
+      // was issued): without it the state is 「登入已過期」, not signed in with every request failing.
+      _idToken = null;
+      _idTokenExpiry = null;
+      AppLog.warn('auth.id_token_refused');
+      notifyListeners();
+      throw const NotSignedIn();
+    }
     await _saveAppToken(result.token, result.expiresAt);
     AppLog.info('auth.session_created');
     return result.token;
