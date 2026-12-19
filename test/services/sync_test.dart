@@ -708,6 +708,19 @@ void main() {
       expect(cloud.folders, contains('folder:全知筆記/圖片 (new)'));
     });
 
+    test('a remembered folder deleted for good meanwhile: looked up again in the same pass, which goes on', () async {
+      await a.put(image);
+      await a.write('一', bodyOf([embed(image)]));
+      await a.sync.setNotesOn(true, media: true);
+      cloud.deletedFolders.add('folder:全知筆記/圖片');
+      final second = MediaFile(uid(22), MediaKind.image, 'jpg', bytes: 5);
+      await a.put(second);
+      await a.write('二', bodyOf([embed(second)]));
+      await a.sync.syncNow();
+      expect(a.sync.state, SyncState.ok);
+      expect(cloud.files.values.singleWhere((f) => f.name == second.name).folder, 'folder:全知筆記/圖片 (new)');
+    });
+
     test('due, but the cloud lost it: it is the last copy, and goes up again', () async {
       await a.put(image);
       await a.write('圖', bodyOf([embed(image)]));

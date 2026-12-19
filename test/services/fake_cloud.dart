@@ -89,6 +89,9 @@ class FakeCloud implements CloudStore {
   /// How many times looking for a folder fails first, as without a network.
   int foldersFail = 0;
 
+  /// Folders the user deleted for good: uploads into them are not found, and looking them up makes a new one.
+  final Set<String> deletedFolders = {};
+
   /// How many times a folder was looked up.
   int folderLookups = 0;
 
@@ -101,7 +104,7 @@ class FakeCloud implements CloudStore {
       throw const CloudError('network', '無法連上 Google 雲端硬碟，請確認網路後再試');
     }
     var id = 'folder:${path.join('/')}';
-    while (trashedFolders.contains(id)) {
+    while (trashedFolders.contains(id) || deletedFolders.contains(id)) {
       id = '$id (new)';
     }
     folders.add(id);
@@ -173,6 +176,7 @@ class FakeCloud implements CloudStore {
     } finally {
       _uploading--;
     }
+    if (deletedFolders.contains(folderId)) throw const CloudError('not_found', '雲端硬碟上找不到這個檔案');
     final bytes = <int>[];
     await for (final chunk in file.openRead()) {
       bytes.addAll(chunk);

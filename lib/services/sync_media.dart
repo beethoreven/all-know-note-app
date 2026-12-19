@@ -167,14 +167,18 @@ extension SyncMedia on SyncEngine {
     }
     final path = SyncEngine.folderOf(f.kind);
     final key = path.join('/');
-    final folder = _folders[key] ??= await cloud.folder(path);
-    final CloudFile uploaded;
+    final cached = _folders[key];
+    final folder = cached ?? (_folders[key] = await cloud.folder(path));
+    CloudFile uploaded;
     try {
       uploaded = await cloud.upload(folder, f.name, file, f.mime);
     } on CloudError catch (e) {
-      // Deleted for good since it was looked up: looked up (and made) again next time.
-      if (e.kind == 'not_found') _folders.remove(key);
-      rethrow;
+      if (e.kind != 'not_found') rethrow;
+      // Deleted for good since it was looked up: looked up (and made) again now, once, so this pass doesn't
+      // fail for a folder only this phone remembered.
+      _folders.remove(key);
+      if (cached == null) rethrow;
+      uploaded = await cloud.upload(_folders[key] = await cloud.folder(path), f.name, file, f.mime);
     }
     if (uploaded.trashed) {
       // The folder went to the trash while this pass was running, and everything put into it with it.
