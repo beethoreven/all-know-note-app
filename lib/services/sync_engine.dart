@@ -46,6 +46,11 @@ abstract final class SyncKeys {
 
   /// How many files notes use that are neither in the cloud nor here, as of that day.
   static const mediaLost = 'sync_media_lost';
+
+  /// The user put the app's Drive folder in the trash: the id of a file found there with it. The notice
+  /// stays until that file is out of the trash (the folder taken out) or gone (the trash emptied); a pass
+  /// that succeeds into a new folder says nothing about the old one.
+  static const folderTrashed = 'sync_folder_trashed';
 }
 
 enum SyncState { idle, running, ok, error }
@@ -297,6 +302,8 @@ class SyncEngine extends ChangeNotifier {
     final kept = await store.keptCloudVersions(user.sub);
     _folders.clear();
     _profileKnown = null;
+    await store.setSetting(SyncKeys.folderTrashed, null);
+
     // ★ All or nothing: stopped half-way with the account still the old one, the next try would keep
     //   these versions as the old account's, and that cloud's older texts would later win over newer ones.
     await store.db.transaction(() async {

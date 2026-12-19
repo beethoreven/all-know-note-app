@@ -282,7 +282,7 @@ Future<bool> ensureSignedIn(BuildContext context, WidgetRef ref, String message)
 @visibleForTesting
 String signInMessage(Object e) {
   if (e is SessionRefused && e.code == SessionRefused.signedOutEverywhere) {
-    return '這個帳號剛登出所有裝置，這次拿到的是之前的登入資料。請再按一次登入。';
+    return '這個帳號剛登出所有裝置，這次拿到的是之前的登入資料。請再按一次登入；還是不行的話，請過幾分鐘再試。';
   }
   final text = e.toString();
   if (text.contains('canceled')) return '已取消登入';

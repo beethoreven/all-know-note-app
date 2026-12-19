@@ -94,6 +94,7 @@ extension SyncMedia on SyncEngine {
   /// whether it goes (not while the switch is being turned off, see [_switchingOff]). What only a draft
   /// uses stays on the phone.
   Future<void> _uploadMedia(CloudStore cloud, {required bool free}) async {
+    await _lookAtTrashedFolder(cloud);
     await store.recordLocalFiles();
     final used = await store.filesInUse();
     final toUpload = <MediaFile>[], toFree = <MediaFile>[];
@@ -182,8 +183,10 @@ extension SyncMedia on SyncEngine {
     }
     if (uploaded.trashed) {
       // The folder went to the trash while this pass was running, and everything put into it with it.
-      // The pass ends here; the next one looks for the folder again and makes a new one.
+      // The pass ends here; the next one looks for the folder again and makes a new one. The user is told
+      // until they take the folder out or empty the trash: only they decide about what is in it.
       _folders.remove(key);
+      await store.setSetting(SyncKeys.folderTrashed, uploaded.id);
       throw const CloudError('folder_trashed', _folderTrashed);
     }
     if (uploaded.md5 != null && uploaded.md5 != md5Local) {
@@ -203,6 +206,22 @@ extension SyncMedia on SyncEngine {
 
   static const _folderTrashed = '雲端硬碟的「${SyncEngine.rootFolder}」資料夾在垃圾桶裡，圖片與影片只剩那裡的一份。'
       '請到雲端硬碟的垃圾桶把它還原';
+
+  /// What the settings page says while [SyncKeys.folderTrashed] is set.
+  static const folderTrashedNotice = _folderTrashed;
+
+  /// Asks about the file that showed the folder in the trash: out of the trash, or gone with an emptied
+  /// trash, and the notice goes. Not reachable now: it stays for a later pass.
+  Future<void> _lookAtTrashedFolder(CloudStore cloud) async {
+    final id = await store.getSetting(SyncKeys.folderTrashed);
+    if (id == null) return;
+    try {
+      final now = await cloud.metadata(id);
+      if (now == null || !now.trashed) await store.setSetting(SyncKeys.folderTrashed, null);
+    } on CloudError catch (e) {
+      if (e.kind == 'network') rethrow;
+    }
+  }
 
   /// Gives up a file that the table says is in the cloud. false when the cloud doesn't have it any more;
   /// then it uploads again.
@@ -299,6 +318,7 @@ extension SyncMedia on SyncEngine {
         await cloud.setTrashed(there.id, false);
         if ((await cloud.metadata(there.id))?.trashed ?? false) {
           // Still there: it went with its folder, which only the user can take out.
+          await store.setSetting(SyncKeys.folderTrashed, there.id);
           throw const CloudError('folder_trashed', _folderTrashed);
         }
         restored++;

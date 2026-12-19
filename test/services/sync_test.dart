@@ -708,6 +708,24 @@ void main() {
       expect(cloud.folders, contains('folder:全知筆記/圖片 (new)'));
     });
 
+    test('the folder put in the trash: the user is told until they take it out, a pass into a new folder or not', () async {
+      await a.put(image);
+      await a.write('一', bodyOf([embed(image)]));
+      await a.sync.setNotesOn(true, media: true);
+      cloud.trashedFolders.add('folder:全知筆記/圖片');
+      final second = MediaFile(uid(23), MediaKind.image, 'jpg', bytes: 5);
+      await a.put(second);
+      await a.write('二', bodyOf([embed(second)]));
+      await a.sync.syncNow();
+      expect(await a.store.getSetting(SyncKeys.folderTrashed), isNotNull);
+      await a.sync.syncNow(); // into a new folder this time, and it succeeds
+      expect(a.sync.state, SyncState.ok);
+      expect(await a.store.getSetting(SyncKeys.folderTrashed), isNotNull, reason: 'the old folder is still in the trash');
+      cloud.trashedFolders.remove('folder:全知筆記/圖片'); // the user took it out
+      await a.sync.syncNow();
+      expect(await a.store.getSetting(SyncKeys.folderTrashed), isNull);
+    });
+
     test('a remembered folder deleted for good meanwhile: looked up again in the same pass, which goes on', () async {
       await a.put(image);
       await a.write('一', bodyOf([embed(image)]));
@@ -959,6 +977,7 @@ void main() {
       await nextDay();
       await b.sync.syncNow();
       expect(b.sync.lastError, contains('垃圾桶'));
+      expect(await b.store.getSetting(SyncKeys.folderTrashed), isNotNull, reason: 'told until it is out of the trash');
     });
 
     test('never with the notes switch off or another account', () async {
