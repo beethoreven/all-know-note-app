@@ -2,7 +2,7 @@ name: all_know_note
 description: "全知筆記：存在自己雲端硬碟的筆記"
 publish_to: 'none'
 
-version: 0.1.7+8
+version: 1.0.0+9
 
 # Every version is pinned to the latest stable release (checked on pub.dev 2026-12-14).
 # Flutter is pinned to 3.50.3 (latest stable on 2026-12-14); .fvmrc names the same version.
