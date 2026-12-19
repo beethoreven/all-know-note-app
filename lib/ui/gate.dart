@@ -166,8 +166,16 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
     }
   }
 
+  /// While signing out deletes this phone's data (AccountWipe.wiping) nothing else shows: not the notes
+  /// being deleted, nor the first-launch page before the deletion is over (an import, a restore or a
+  /// sign-in started there would be deleted with the rest).
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
+        valueListenable: ref.watch(accountWipeProvider).wiping,
+        builder: (context, wiping, _) => wiping ? const _SigningOut() : _screen(context),
+      );
+
+  Widget _screen(BuildContext context) {
     final settings = ref.watch(settingsProvider);
     if (!settings.hasValue) return const Scaffold(body: SizedBox.shrink());
     final s = settings.value!;
@@ -186,6 +194,27 @@ class _AppGateState extends ConsumerState<AppGate> with WidgetsBindingObserver {
     if (!_started) WidgetsBinding.instance.addPostFrameCallback((_) => _onMainScreen());
     return const MainShell();
   }
+}
+
+class _SigningOut extends StatelessWidget {
+  const _SigningOut();
+
+  @override
+  Widget build(BuildContext context) => const PopScope(
+        canPop: false,
+        child: Scaffold(
+          body: Center(
+            child: Padding(
+              padding: EdgeInsets.all(24),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                CircularProgressIndicator(),
+                SizedBox(height: 16),
+                Text('正在登出並刪除手機上的資料，請勿關閉 App…', textAlign: TextAlign.center),
+              ]),
+            ),
+          ),
+        ),
+      );
 }
 
 /// This version is below the minimum set in the admin console: explain why and link to the update.

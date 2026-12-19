@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:all_know_note/data/store.dart';
 import 'package:all_know_note/domain/note.dart';
 import 'package:all_know_note/services/api_client.dart';
 import 'package:all_know_note/services/daily_check.dart';
@@ -74,20 +75,8 @@ void main() {
     expect(find.textContaining('無法連上'), findsNothing);
   });
 
-  for (final on in [true, false]) {
-    appTest('signing out ${on ? 'says what becomes of the files in the cloud' : 'with nothing in the cloud just asks'}',
-        (tester) async {
-      await pumpApp(tester, signedIn: true, settings: {if (on) SyncKeys.media: '1'});
-      await tap(tester, find.byType(CircleAvatar));
-      await tap(tester, '登出');
-      expect(find.textContaining('要登出嗎？手機上的筆記會保留。'), findsOneWidget);
-      expect(find.textContaining('要再登入才能下載來看'), on ? findsOneWidget : findsNothing);
-      await tap(tester, '取消');
-    });
-  }
-
-  for (final answer in [200, 500]) {
-    appTest('登出所有裝置 ${answer == 200 ? 'signs this phone out once the backend has done it' : 'that fails changes nothing here'}',
+  for (final (answer, delete) in [(200, true), (200, false), (500, false)]) {
+    appTest('登出所有裝置 ${answer == 200 ? 'then signs this phone out the way 登出 does (${delete ? 'deleting' : 'kept: signed out all the same, nothing deleted'})' : 'that fails changes nothing here'}',
         (tester) async {
       final asked = <String>[];
       final store = await pumpApp(tester,
@@ -116,10 +105,20 @@ void main() {
         await tester.pump(const Duration(milliseconds: 50));
       }
       expect(asked, contains('/all-know-note/api/v1/session/revoke-all Bearer akn1.mine'));
-      final user = await tester.runAsync(() => store.getSetting('auth_user'));
       if (answer == 200) {
+        // This phone goes on as 登出 does: the notes aren't synced, so it says that all of them go.
+        expect(find.textContaining('登出會刪除手機上的全部資料'), findsOneWidget);
+        await tap(tester, delete ? '刪除並登出' : '取消');
+      }
+      final user = await tester.runAsync(() => store.getSetting('auth_user'));
+      if (answer == 200 && delete) {
         expect(user, isNull);
-        expect(find.text('已登出所有裝置'), findsOneWidget);
+        expect(find.text('已登出，手機上的資料已刪除'), findsOneWidget);
+      } else if (answer == 200) {
+        expect(user, isNull, reason: 'kept signed in, it would hold a pass that no longer works');
+        expect(find.text('其他裝置都已登出。這支手機也已登出，手機上的資料沒有刪除。'), findsOneWidget);
+        expect(File('${dir.path}/auth_pass.json').existsSync(), isFalse);
+        expect(await tester.runAsync(() => store.getSetting(Keys.userName)), isNotNull, reason: 'nothing deleted');
       } else {
         expect(user, isNotNull, reason: 'the other phones are still signed in, so this one stays too');
         expect(find.textContaining('沒有登出：伺服器忙'), findsOneWidget);

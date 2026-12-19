@@ -298,6 +298,33 @@ extension StoreMedia on Store {
     return true;
   }
 
+  // ── Before signing out ─────────────────────────────────────
+
+  /// The files that would be lost with the phone's own copies, for signing out: those a note or a draft
+  /// uses, and those the cloud's text names but which never went up themselves (kept for a conflict copy
+  /// on another phone, see [cleanupMedia]). The cloud isn't asked: a file that is still the phone's own
+  /// wasn't given up, so the cloud's copy was never found to be this one.
+  Future<List<MediaFile>> ownFilesToKeep() async {
+    final used = await mediaInUse();
+    final rows = {for (final r in await mediaRows()) r.id: r};
+    return [
+      for (final (f, _) in await _mediaIn(filesDir))
+        if (used.containsKey(f.id) || _namedNeverUp(rows[f.id])) f,
+    ];
+  }
+
+  static bool _namedNeverUp(MediaRow? r) => r != null && r.named && r.cloudFileId == null;
+
+  /// The files a note or a draft uses that are on the phone only as a cached copy. The cloud is to have
+  /// them; whether it does has to be asked (SyncEngine.beforeSignOut).
+  Future<List<MediaFile>> cachedFilesInUse() async {
+    final used = await mediaInUse();
+    return [
+      for (final (f, _) in await _mediaIn(cacheDir))
+        if (used.containsKey(f.id) && !await mediaFile(f).exists()) f,
+    ];
+  }
+
   // ── The space they take ────────────────────────────────────
 
   /// Bytes of the phone's own files and of the cached ones.

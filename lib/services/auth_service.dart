@@ -67,6 +67,43 @@ class SessionRefused extends NotSignedIn {
   static const signedOutEverywhere = 'signed_out_everywhere';
 }
 
+/// The account picked to sign in isn't the one the notes on this phone belong to ([DataOwners]).
+/// Nothing was remembered of it, and Google's own sign-in was dropped so that the next 登入 asks again.
+class DataOfAnotherAccount implements Exception {
+  const DataOfAnotherAccount(this.ownerEmail);
+
+  /// The owner's e-mail, when this phone knows it.
+  final String? ownerEmail;
+
+  @override
+  String toString() => '這支手機上的資料屬於 ${ownerEmail ?? '另一個 Google 帳號'}。要換帳號，請先用原本的帳號登入，再登出。';
+}
+
+/// Who the notes on this phone belong to. Storage that knows it ([StoreAuthStorage]) implements this too.
+///
+/// ★ What was written before signing in becomes the first signed-in account's. After that, another
+///   account can't sign in: what is here would otherwise become its notes and go up to its Drive. The
+///   way to another account is signing out with this one, which deletes them (account_wipe.dart).
+abstract interface class DataOwners {
+  /// The account the notes are, or null when they are nobody's yet.
+  Future<({String sub, String? email})?> dataOwner();
+
+  /// [user] signed in: the notes are theirs from now on, unless they are another's already.
+  Future<void> claimData(SignedInUser user);
+
+  /// Signing out is deleting this phone's data (or was cut off doing it): nobody signs in meanwhile, or the
+  /// deletion would take the new sign-in with it.
+  Future<bool> clearing();
+}
+
+/// Signing in while signing out deletes this phone's data ([DataOwners.clearing]).
+class SigningOutNow implements Exception {
+  const SigningOutNow();
+
+  @override
+  String toString() => '正在登出並刪除手機上的資料，請等它完成再登入';
+}
+
 abstract class AuthStorage {
   Future<String?> read(String key);
   Future<void> write(String key, String? value);
@@ -102,6 +139,9 @@ class AuthService extends ChangeNotifier {
   /// (feedback waiting to be sent). Set where the service is made (createAuthService).
   Future<void> Function()? onSignedOut;
 
+  /// Who the notes on this phone belong to, when the storage knows ([DataOwners]).
+  DataOwners? get _owners => switch (_storage) { final DataOwners o => o, _ => null };
+
   SignedInUser? _user;
   String? _appToken;
   DateTime? _appTokenExpiry;
@@ -111,7 +151,13 @@ class AuthService extends ChangeNotifier {
   DateTime? _idTokenExpiry;
   bool _initialized = false;
 
-  static const _keyUser = 'auth_user';
+  /// How long Google's own initialising and signing out are waited for.
+  static const _googleWait = Duration(seconds: 10);
+
+  static const _keyUser = userKey;
+
+  /// Which account is signed in (in the settings table with the app's storage).
+  static const userKey = 'auth_user';
   static const _keyToken = tokenKey;
   static const _keyTokenExpiry = tokenExpiryKey;
 
@@ -160,6 +206,8 @@ class AuthService extends ChangeNotifier {
         final exp = int.tryParse(await _storage.read(_keyTokenExpiry) ?? '');
         _appTokenExpiry = exp == null ? null : DateTime.fromMillisecondsSinceEpoch(exp * 1000, isUtc: true);
         _setUser(user);
+        // Signed in by a version from before the owner was noted, or the app closed right after signing in.
+        await _owners?.claimData(user);
       }
       AppLog.info(_user != null ? 'auth.restored' : 'auth.restore_none', {'token': _appToken != null, 'state': state.name});
     } catch (e, st) {
@@ -167,7 +215,8 @@ class AuthService extends ChangeNotifier {
     }
     if (!Env.googleConfigured) return;
     try {
-      await _signIn.initialize(serverClientId: Env.webClientId);
+      // Not waited for long: at start-up the app (and a sign-out the app was closed during) waits for this.
+      await _signIn.initialize(serverClientId: Env.webClientId).timeout(_googleWait);
     } catch (e, st) {
       AppLog.error('auth.init_failed', e, st);
     }
@@ -194,8 +243,24 @@ class AuthService extends ChangeNotifier {
   Future<SignedInUser> signIn() async {
     if (!Env.googleConfigured) throw StateError('這個版本還沒設定 Google 登入');
     await init();
+    if (await _owners?.clearing() ?? false) throw const SigningOutNow();
     final account = await _signIn.authenticate();
+    if (await _owners?.clearing() ?? false) throw const SigningOutNow();
     final user = SignedInUser(sub: account.id, email: account.email, name: account.displayName, photoUrl: account.photoUrl);
+    // ★ Before anything of this account is remembered: picked again after 「登入已過期」 with another account,
+    //   the one that is remembered stays as it is.
+    final owner = await _owners?.dataOwner();
+    if (owner != null && owner.sub != user.sub) {
+      AppLog.warn('auth.data_of_another_account');
+      try {
+        await _signIn.signOut().timeout(_googleWait);
+      } catch (e) {
+        AppLog.warn('auth.signout_failed', {'type': e.runtimeType.toString()});
+      }
+      throw DataOfAnotherAccount(owner.email);
+    }
+    // Before the account is: a sign-in that fails half-way leaves no account without its notes' owner.
+    await _owners?.claimData(user);
     await _storage.write(
         _keyUser, jsonEncode({'sub': user.sub, 'email': user.email, 'name': user.name, 'photo': user.photoUrl}));
     if (_user?.sub != user.sub) await _saveAppToken(null, null);
@@ -209,7 +274,7 @@ class AuthService extends ChangeNotifier {
       // The backend won't take this ID token (Google handed out one from before a sign-out of all devices).
       // Google's own sign-in is dropped too, so that the next 登入 gets a new token; this one isn't a sign-in.
       try {
-        await _signIn.signOut();
+        await _signIn.signOut().timeout(_googleWait);
       } catch (e) {
         AppLog.warn('auth.signout_failed', {'type': e.runtimeType.toString()});
       }
@@ -221,9 +286,12 @@ class AuthService extends ChangeNotifier {
     return user;
   }
 
+  /// Forgets the sign-in: the account, the pass, Google's own sign-in. Nothing else on the phone; whose
+  /// the notes are ([DataOwners]) stays too. Signing out from the account sheet deletes the notes as well,
+  /// signing out here first (AccountWipe); with 「登入已過期」 it is only this.
   Future<void> signOut() async {
     try {
-      if (Env.googleConfigured) await _signIn.signOut();
+      if (Env.googleConfigured) await _signIn.signOut().timeout(_googleWait);
     } catch (e) {
       AppLog.warn('auth.signout_failed', {'type': e.runtimeType.toString()});
     } finally {

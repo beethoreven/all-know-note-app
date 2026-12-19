@@ -526,7 +526,7 @@ extension SyncMedia on SyncEngine {
 
   Future<Fetched> _tryFetch(
       MediaFile f, File target, int tries, void Function(int received, int? total)? onProgress) async {
-    if (auth.user == null) return Fetched.signedOut;
+    if (auth.user == null || _stopping) return Fetched.signedOut;
     if (!await _rightAccount()) return Fetched.otherAccount;
     for (var n = 1;; n++) {
       try {
@@ -578,12 +578,15 @@ extension SyncMedia on SyncEngine {
     // writing, and with a shared name it would write into the next attempt's file — after that
     // one was renamed, into the target itself.
     final tmp = File('${target.path}.${Store.newId()}.part');
+    final generation = _generation;
     final transfer = cloud.downloadToFile(fileId, tmp, onProgress: onProgress);
     try {
       await (limit == null ? transfer : transfer.timeout(limit));
       if (expected != null && await _md5Of(tmp) != expected) {
         throw const CloudError('other', '下載的檔案不完整');
       }
+      // Signed out meanwhile, and this phone's data deleted or being deleted: the file was the account's.
+      if (generation != _generation || _stopping) throw const NotSignedIn();
       await tmp.rename(target.path);
     } catch (_) {
       await deleteIfThere(tmp);

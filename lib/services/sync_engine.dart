@@ -71,6 +71,42 @@ enum Fetched {
   final String why;
 }
 
+/// What only this phone has, as far as could be told before signing out ([SyncEngine.beforeSignOut]).
+class LeftOnPhone {
+  const LeftOnPhone({this.notes = 0, this.notebooks = 0, this.files = 0, this.drafts = 0, this.unsure});
+
+  /// Notes and notebooks with changes the cloud doesn't have.
+  final int notes, notebooks;
+
+  /// Pictures, GIFs and videos the cloud isn't known to have.
+  final int files;
+
+  /// Writing that was never saved: drafts never sync.
+  final int drafts;
+
+  /// Why it couldn't be made sure of (the sync failed, no network); null when it could.
+  final String? unsure;
+
+  /// Everything is in the cloud.
+  bool get nothing => unsure == null && notes + notebooks + files + drafts == 0;
+
+  /// Something here that [shown] didn't count: the user agreed to lose less than this.
+  bool isMoreThan(LeftOnPhone shown) =>
+      notes > shown.notes || notebooks > shown.notebooks || files > shown.files || drafts > shown.drafts;
+}
+
+/// Something only this phone has was added after the user agreed to sign out ([SyncEngine.stoppedFor]).
+/// Also when, right before deleting, the sign-in turns out expired or an update is required: nothing is
+/// deleted then ([message] says why).
+class SignOutChanged implements Exception {
+  const SignOutChanged([this.message = '手機上的資料剛剛有變動，沒有登出。請再按一次登出']);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 /// Thrown when turning a cloud switch on or off can't proceed; the message is for the user.
 class SyncProblem implements Exception {
   const SyncProblem(this.message);
@@ -350,9 +386,13 @@ class SyncEngine extends ChangeNotifier {
     _held = true;
     _cloudMoved = false;
     _askedMeanwhile = false;
+    _lastPassOk = false;
     try {
       final user = auth.user;
       if (user == null) return;
+      // Signing out is deleting this phone's data, or was cut off doing it (AccountWipe): with the notes
+      // going, a pass would take what the cloud has for unused.
+      if (await store.getSetting(Keys.clearing) != null) return;
       if (!await notesOn) {
         _lastRun = DateTime.now();
         // Nothing syncs, but what is in the cache ends all the same.
@@ -379,6 +419,7 @@ class SyncEngine extends ChangeNotifier {
         if (complete) await _reconcile(cloud, now: interactive);
         state = SyncState.ok;
         lastError = null;
+        _lastPassOk = true;
         // Not while the cloud keeps changing under the passes: the retries are what is left then, and
         // their limit must hold (see the end of syncNow).
         if (!_cloudMoved) {
@@ -424,6 +465,136 @@ class SyncEngine extends ChangeNotifier {
     }
     _again = false;
     await syncNow();
+  }
+
+  /// A sync pass or a switch change is running.
+  bool get busy => _held;
+
+  // ── Signing out (account_wipe.dart) ────────────────────────
+
+  /// Before signing out with 「筆記與雲端同步」 on: one pass now (the user is looking, so Google may ask for
+  /// access), then what only this phone has. Nothing in the cloud or here is changed by the counting.
+  ///
+  /// ★ A file the phone keeps only a cached copy of counts unless the cloud's copy is this very one (its
+  ///   MD5): the table saying that the cloud has it is no proof (the user may have deleted it there).
+  Future<LeftOnPhone> beforeSignOut() async {
+    // A pass of its own (interactive), not merged into one that was running: syncNow takes the engine
+    // before its first await, so nothing can take it between the look and the call.
+    while (true) {
+      await whenIdle();
+      if (_held) continue;
+      await syncNow(interactive: true);
+      break;
+    }
+    await _hold();
+    try {
+      // How the last pass ended, ours or one that ran right after it. Only a pass that went all the way
+      // through counts: one that stopped early (no account, another account's Drive) checked nothing.
+      var unsure = _lastPassOk && state == SyncState.ok ? null : (lastError ?? '同步沒有完成');
+      final here = await _leftHere();
+      var files = here.files;
+      final cached = await store.cachedFilesInUse();
+      if (unsure != null) {
+        files += cached.length;
+      } else {
+        final cloud = _cloud(interactive: false);
+        for (final f in cached) {
+          try {
+            if (!await _sameInCloud(cloud, f, store.cachedFile(f))) files++;
+          } on FileSystemException {
+            // Gone from the cache meanwhile: the cloud is all there is of it now, whatever happens here.
+          } catch (e) {
+            files++;
+            unsure ??= e is CloudError ? e.message : '沒辦法確認圖片與影片都在雲端';
+          }
+        }
+      }
+      AppLog.info('sync.before_sign_out', {
+        'notes': here.notes,
+        'notebooks': here.notebooks,
+        'files': files,
+        'drafts': here.drafts,
+        'unsure': unsure != null,
+      });
+      return LeftOnPhone(
+          notes: here.notes, notebooks: here.notebooks, files: files, drafts: here.drafts, unsure: unsure);
+    } finally {
+      _release();
+    }
+  }
+
+  /// What only this phone has by its own records, without asking the cloud: unsent changes, drafts, and
+  /// the phone's own files ([StoreMedia.ownFilesToKeep]).
+  Future<LeftOnPhone> _leftHere() async {
+    final unsent = await store.notSentToCloud();
+    return LeftOnPhone(
+        notes: unsent.notes,
+        notebooks: unsent.notebooks,
+        drafts: unsent.drafts,
+        files: (await store.ownFilesToKeep()).length);
+  }
+
+  /// Runs [work] (signing out, then deleting this phone's data) with the sync stopped: a pass under way
+  /// is waited for, the retry is called off, and nothing starts until [work] is over (a pass asked for
+  /// meanwhile, by returning to the app, Wi‑Fi or the retry, does nothing). Afterwards the engine knows
+  /// nothing of the account any more.
+  ///
+  /// [shown]: what the user was told would be lost. Something more of it here now (a note saved meanwhile)
+  /// stops it before [work] with [SignOutChanged].
+  ///
+  /// ★ Downloads for showing a file run outside the passes. One under way when this starts (or given up on
+  ///   by a time limit and still going) doesn't put its file in place any more ([_generation]), and none
+  ///   starts meanwhile ([_stopping]): what the account had must not turn up after the wipe.
+  Future<void> stoppedFor(Future<void> Function() work, {LeftOnPhone? shown}) async {
+    _stopping = true;
+    try {
+      await _hold();
+      // From here on what downloads land is deleted with the rest, or doesn't land at all.
+      _generation++;
+      _retry?.cancel();
+      _retry = null;
+      try {
+        if (shown != null && (await _leftHere()).isMoreThan(shown)) throw const SignOutChanged();
+        await work();
+      } finally {
+        _forgetAccount();
+        _release();
+      }
+    } finally {
+      _generation++;
+      _stopping = false;
+      notifyListeners();
+    }
+  }
+
+  /// [stoppedFor] is running.
+  bool _stopping = false;
+
+  /// Counts [stoppedFor]s begun and ended: a download that began under another one doesn't put its file
+  /// in place (_SyncMedia._transfer).
+  int _generation = 0;
+
+  /// The last pass went all the way through and ended well.
+  bool _lastPassOk = false;
+
+  /// What the engine remembers of the account and its cloud.
+  void _forgetAccount() {
+    _retry?.cancel();
+    _retry = null;
+    _retries = 0;
+    _again = false;
+    _cloudMoved = false;
+    _askedMeanwhile = false;
+    _cloudMovedRuns = 0;
+    _folders.clear();
+    _folderInTrash = false;
+    _profileKnown = null;
+    _lastRun = null;
+    heldForWifi = 0;
+    notHad.clear();
+    arriving.value = null;
+    state = SyncState.idle;
+    lastError = null;
   }
 
   Future<void> _fail(String message) async {

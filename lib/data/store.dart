@@ -27,6 +27,18 @@ abstract final class Keys {
   /// The notebook new notes go to, and when that was chosen (ms).
   static const defaultNotebook = 'default_notebook';
   static const defaultNotebookAt = 'default_notebook_at';
+
+  /// Whose the notes on this phone are: the Google account (sub) that first signed in with them here, and
+  /// its e-mail for telling the user. Another account can't sign in until they are deleted, by signing out
+  /// with this one (AuthService.signIn, services/account_wipe.dart). In the database, so they go with the
+  /// notes into Android's backup and come back with them.
+  static const dataOwner = 'data_owner';
+  static const dataOwnerEmail = 'data_owner_email';
+
+  /// Set while signing out deletes this phone's data, from the moment it signs out until the last file is
+  /// gone (services/account_wipe.dart). Meanwhile nothing syncs and nobody can sign in, also after the app
+  /// was closed in the middle, until the next start has finished it.
+  static const clearing = 'sign_out_wipe_pending';
 }
 
 /// A user-facing reason a save was refused.
@@ -615,6 +627,54 @@ class Store {
   Future<List<DraftRow>> drafts() => (db.select(db.drafts)..orderBy([(t) => OrderingTerm.desc(t.updatedAt)])).get();
 
   Future<void> deleteDraft(String key) => (db.delete(db.drafts)..where((t) => t.key.equals(key))).go();
+
+  // ── Signing out ────────────────────────────────────────────
+
+  /// What this phone has changed that the cloud doesn't have yet: notes and notebooks whose version isn't
+  /// the cloud's, and every draft (drafts never sync). Those deleted for good aren't counted: what would be
+  /// lost is a deletion, not something written.
+  Future<({int notes, int notebooks, int drafts})> notSentToCloud() async {
+    final r = await db.customSelect(
+      'SELECT (SELECT COUNT(*) FROM notes WHERE deleted = 0 AND '
+      '(content_rev IS NOT cloud_content_rev OR meta_rev IS NOT cloud_meta_rev)) AS notes, '
+      // The first notebook has no version name until it is changed, and isn't sent before.
+      "(SELECT COUNT(*) FROM notebooks WHERE deleted = 0 AND rev != '' AND rev IS NOT cloud_rev) AS notebooks, "
+      '(SELECT COUNT(*) FROM drafts) AS drafts',
+    ).getSingle();
+    return (notes: r.read<int>('notes'), notebooks: r.read<int>('notebooks'), drafts: r.read<int>('drafts'));
+  }
+
+  /// Deletes every note, notebook, draft and file record, and every setting but [keep], in one transaction.
+  /// Signing out only (services/account_wipe.dart), and only once nothing can sync any more.
+  ///
+  /// ★ Rows are taken out, not marked deleted ([deleteForGood] leaves marks that a sync would carry to the
+  ///   cloud). Through drift's own delete, so that what watches the tables hears of it: the gate goes back
+  ///   to the first-launch page, the reminders are taken off the phone.
+  Future<void> deleteAllLocalData({required Set<String> keep}) => db.transaction(() async {
+        await db.delete(db.drafts).go();
+        await db.delete(db.notes).go();
+        await db.delete(db.notebooks).go();
+        await db.delete(db.media).go();
+        await (db.delete(db.settings)..where((t) => t.key.isNotIn(keep))).go();
+        // As on a phone that never had any: the lists already open (the notebooks) don't ask for it again.
+        await defaultNotebook();
+      });
+
+  /// The phone's own files and the cached ones, the versions kept per cloud account, and the server's clock
+  /// (deleteAllLocalData). Throws when one can't be deleted: the wipe is finished at the next start.
+  Future<void> deleteAllLocalFiles() async {
+    for (final base in [filesDir, cacheDir]) {
+      for (final kind in MediaKind.values) {
+        final folder = Directory('${base.path}/${kind.folder}');
+        if (await folder.exists()) await folder.delete(recursive: true);
+      }
+    }
+    final versions = Directory('${filesDir.path}/cloud_versions');
+    if (await versions.exists()) await versions.delete(recursive: true);
+    for (final f in [_serverClockFile, File('${_serverClockFile.path}.tmp')]) {
+      if (await f.exists()) await f.delete();
+    }
+  }
 
   // ── Numbers ────────────────────────────────────────────────
 

@@ -76,6 +76,15 @@ class _FakePlatform extends GoogleSignInPlatform with MockPlatformInterfaceMixin
   Future<void> disconnect(DisconnectParams params) async {}
 }
 
+/// Google that never answers when initialised or signed out of.
+class _StuckPlatform extends _FakePlatform {
+  @override
+  Future<void> init(InitParameters params) => Completer<void>().future;
+
+  @override
+  Future<void> signOut(SignOutParams params) => Completer<void>().future;
+}
+
 /// 登入一次就記住:開 App 不請系統「自動登入」(那會在系統不肯時跳出選帳號畫面)。
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -485,6 +494,21 @@ void main() {
     expect(storage.values.containsKey('auth_app_token'), isFalse);
     expect(auth.state, AuthState.sessionExpired);
   });
+
+  testWidgets('Google 初始化或登出卡住：最多等 10 秒，開 App（和開 App 時續做的清除）不會一直卡著', (tester) async {
+    GoogleSignInPlatform.instance = _StuckPlatform();
+    storage.values['auth_user'] = jsonEncode({'sub': 'u1', 'email': 'me@example.com'});
+    final auth = AuthService(storage);
+    var initialised = false, signedOut = false;
+    unawaited(auth.init().then((_) => initialised = true));
+    await tester.pump(const Duration(seconds: 11));
+    expect(initialised, isTrue);
+    expect(auth.user?.sub, 'u1');
+    unawaited(auth.signOut().then((_) => signedOut = true));
+    await tester.pump(const Duration(seconds: 11));
+    expect(signedOut, isTrue);
+    expect(auth.user, isNull);
+  });
 }
 
 /// Notes every write, each as the values it carried at once.
@@ -531,4 +555,3 @@ class _FailingPassStorage implements AuthStorage, AuthStorageAllAtOnce {
     return inner.writeAll(values);
   }
 }
-

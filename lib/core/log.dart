@@ -134,6 +134,30 @@ abstract final class AppLog {
     }
   }
 
+  /// 刪掉全部記錄(登出時連手機上的資料一起刪:AccountWipe)。之後寫的從新的檔案開始。
+  /// 跟寫入排同一條隊,不會同時動同一個檔案。
+  static Future<void> clear() {
+    _pending.clear();
+    final dir = _dir;
+    if (dir == null) return Future.value();
+    return _writing = _writing.then((_) async {
+      if (!await dir.exists()) return;
+      await for (final e in dir.list()) {
+        if (e is File) await e.delete();
+      }
+    }).catchError((Object _) {});
+  }
+
+  /// 測試用:改寫到 [noBackupDir](null:不寫檔),寫入的隊伍重新開始。隊伍是全域的,上一個畫面測試留下的
+  /// 屬於它自己的假時間,接著排會永遠等不到。
+  @visibleForTesting
+  static Future<void> debugRestart(String? noBackupDir) async {
+    _writing = Future.value();
+    _dir = null;
+    _pending.clear();
+    if (noBackupDir != null) await init(noBackupDir);
+  }
+
   /// 最近 7 天的記錄(送意見回饋用)。
   static Future<List<Map<String, Object?>>> recent() async {
     await prune();
