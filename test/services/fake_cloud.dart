@@ -49,11 +49,15 @@ class FakeCloud implements CloudStore {
     if (loseAnswers) throw const CloudError('network', 'no answer');
   }
 
+  /// The names of the hidden area's files read so far.
+  final read = <String>[];
+
   @override
   Future<Uint8List> readAppData(String fileId) async {
     _check();
     await beforeRead?.call();
     final e = files[fileId];
+    if (e != null) read.add(e.name);
     if (e == null) throw const CloudError('not_found', 'not found');
     return Uint8List.fromList(e.bytes);
   }
@@ -249,9 +253,9 @@ class FakeEntry {
   final String? folder;
   DateTime createdAt = DateTime.now();
 
-  /// Like Drive, files in the user's folders report the MD5 of what arrived.
-  CloudFile toCloud(String id) => CloudFile(
-      id: id, name: name, size: bytes.length, md5: appData ? null : md5.convert(bytes).toString(), props: Map.of(props));
+  /// Like Drive, files report the MD5 of what arrived, in the hidden area too.
+  CloudFile toCloud(String id) =>
+      CloudFile(id: id, name: name, size: bytes.length, md5: md5.convert(bytes).toString(), props: Map.of(props));
 }
 
 /// 測試用的假 Google 登入：不會自動登入，Drive 權限直接給。

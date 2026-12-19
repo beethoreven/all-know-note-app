@@ -465,6 +465,109 @@ void main() {
         hasLength(1), reason: 'B\'s versions are kept for when it is chosen again; A\'s were taken up');
   });
 
+  test('two phones write the same note at once: the one whose write was overwritten finds out, both texts stay',
+      () async {
+    final n = await a.write('原文');
+    await both();
+    await settle();
+    final entry = cloud.files.entries.singleWhere((e) => e.value.name == 'akn_note_${n.id}.json');
+    await a.write('甲改的', NoteBody.empty, (await a.store.byId(n.id))!);
+    await b.write('乙改的', NoteBody.empty, (await b.store.byId(n.id))!);
+    final before = (bytes: List.of(entry.value.bytes), props: Map.of(entry.value.props));
+    var asked = 0;
+    cloud.beforeAnswer = (id) async {
+      // a's check before writing, then a's look after: by then b, which had checked before a wrote, writes.
+      if (id != entry.key || ++asked != 2) return;
+      entry.value
+        ..bytes = before.bytes
+        ..props.addAll(before.props);
+      await b.sync.syncNow();
+    };
+    await a.sync.syncNow();
+    cloud.beforeAnswer = null;
+    await settle(3);
+    for (final p in [a, b]) {
+      final titles = await p.titles();
+      expect(titles, hasLength(2));
+      expect(titles.where((t) => t.contains('甲改的')), hasLength(1), reason: 'a\'s text stays');
+      expect(titles.where((t) => t.contains('乙改的')), hasLength(1));
+    }
+  });
+
+  for (final ours in ['later', 'earlier']) {
+    test('a note sent as a new file by two phones at once, this phone\'s file the $ours: the earlier file\'s text '
+        'stays as a conflict copy, once', () async {
+      final n = await a.write('這支的');
+      await a.sync.setNotesOn(true);
+      final entry = cloud.files.values.singleWhere((e) => e.name == 'akn_note_${n.id}.json');
+      final m = (jsonDecode(utf8.decode(entry.bytes)) as Map).cast<String, Object?>();
+      m['title'] = '另一支的';
+      m['content_rev'] = 'other-rev';
+      final u = int.parse(entry.props['u']!) + (ours == 'later' ? -1 : 1);
+      cloud.files['double'] = FakeEntry(entry.name, utf8.encode(jsonEncode(m)),
+          {...entry.props, 'c': 'other-rev', 'u': '$u'},
+          appData: true);
+      await a.sync.syncNow();
+      await a.sync.syncNow();
+      expect(await a.titles(), ours == 'later' ? ['另一支的（衝突副本）', '這支的'] : ['另一支的', '這支的（衝突副本）']);
+      expect(cloud.files.values.where((e) => e.name == entry.name), hasLength(1));
+    });
+  }
+
+  test('a file that always reads as changed doesn\'t keep the sync going round', () async {
+    final n = await a.write('一');
+    await a.sync.setNotesOn(true);
+    // Its version in the listing never matches what is in it.
+    cloud.files.values.singleWhere((e) => e.name == 'akn_note_${n.id}.json').props['c'] = 'never-this';
+    final before = cloud.listings;
+    await a.sync.syncNow();
+    expect(cloud.listings - before, lessThanOrEqualTo(4));
+  });
+
+  test('the profile: a change whose time is older than the other part\'s still arrives', () async {
+    final book = await b.store.createNotebook('書');
+    await both();
+    await settle();
+    final day = DateTime.now().add(const Duration(days: 1)).millisecondsSinceEpoch;
+    await b.store.setSetting(Keys.defaultNotebook, book);
+    await b.store.setSetting(Keys.defaultNotebookAt, '$day');
+    await a.store.setSetting(Keys.userName, '甲');
+    await a.store.setSetting(SyncKeys.userNameAt, '${day + 1000}');
+    await a.sync.syncNow();
+    await b.sync.syncNow(); // the profile's time stays a's
+    await a.sync.syncNow();
+    expect(await a.store.getSetting(Keys.defaultNotebook), book);
+  });
+
+  test('the profile: a name saved while it goes up goes up too', () async {
+    await a.store.setSetting(Keys.userName, '甲');
+    cloud.beforeCreate = (name) async {
+      if (name != 'akn_profile.json') return;
+      await a.store.setSetting(Keys.userName, '甲改名');
+      await a.store.setSetting(SyncKeys.userNameAt, '${DateTime.now().add(const Duration(days: 1)).millisecondsSinceEpoch}');
+    };
+    await a.sync.setNotesOn(true);
+    cloud.beforeCreate = null;
+    await a.sync.syncNow();
+    await b.sync.setNotesOn(true);
+    expect(await b.store.getSetting(Keys.userName), '甲改名');
+  });
+
+  test('the profile is read only when it changed', () async {
+    await a.store.setSetting(Keys.userName, '小明');
+    await both();
+    final before = cloud.read.length;
+    await a.sync.syncNow();
+    await a.sync.syncNow();
+    expect(cloud.read.skip(before).where((n) => n == 'akn_profile.json'), isEmpty,
+        reason: 'a wrote it, nothing changed since');
+    await b.store.setSetting(Keys.userName, '小美');
+    await b.store.setSetting(SyncKeys.userNameAt, '${DateTime.now().add(const Duration(days: 1)).millisecondsSinceEpoch}');
+    await b.sync.syncNow();
+    await a.sync.syncNow();
+    expect(await a.store.getSetting(Keys.userName), '小美');
+  });
+
   group('files', () {
     test('the second switch needs the first, and goes off first', () async {
       await expectLater(a.sync.setMediaOn(true), throwsA(isA<SyncProblem>()));
@@ -556,6 +659,35 @@ void main() {
         expect(cloud.files.values.where((f) => f.name == image.name).single.bytes, utf8.encode('content of ${image.name}'));
       });
     }
+
+    test('due, but the cloud\'s file of that name is another one: it is the last copy, and goes up again', () async {
+      await a.put(image);
+      await a.write('圖', bodyOf([embed(image)]));
+      await both(media: true);
+      expect(a.files, {'cache/images/${image.name}'});
+      cloud.files.values.singleWhere((f) => f.name == image.name).bytes = utf8.encode('another file');
+      await a.later(const Duration(days: 8));
+      await a.sync.syncNow();
+      expect(await a.content(image), 'content of ${image.name}');
+      expect(cloud.files.values.where((f) => f.name == image.name).map((f) => utf8.decode(f.bytes)),
+          contains('content of ${image.name}'));
+    });
+
+    test('the phone\'s own file and the cloud\'s of that name differ: the phone\'s goes up again', () async {
+      cloud.tellsNoMd5 = true;
+      await a.put(image);
+      await a.write('圖', bodyOf([embed(image)]));
+      await a.sync.setNotesOn(true, media: true);
+      expect(a.files, {'files/images/${image.name}'});
+      cloud.files.values.singleWhere((f) => f.name == image.name).bytes = utf8.encode('another file');
+      cloud.tellsNoMd5 = false;
+      await a.sync.syncNow();
+      expect(cloud.files.values.where((f) => f.name == image.name).map((f) => utf8.decode(f.bytes)),
+          contains('content of ${image.name}'));
+      await a.sync.syncNow();
+      expect(a.files, {'cache/images/${image.name}'}, reason: 'given up once the cloud has it');
+      expect(await a.content(image), 'content of ${image.name}');
+    });
 
     test('due, but the cloud lost it: it is the last copy, and goes up again', () async {
       await a.put(image);

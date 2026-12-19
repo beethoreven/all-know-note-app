@@ -137,6 +137,7 @@ extension _SyncNotes on SyncEngine {
       }
     }
     for (final f in doubles) {
+      if (f.name.startsWith(notePrefix)) await _keepDoubleText(cloud, f, files[f.name]!);
       await cloud.delete(f.id);
     }
     var complete = await _syncNotebooks(cloud, files);
@@ -147,6 +148,33 @@ extension _SyncNotes on SyncEngine {
   }
 
   static int _at(CloudFile f) => int.tryParse(f.props['u'] ?? '') ?? 0;
+
+  /// Two phones sent the same note as a new file at once: before the earlier file goes, a text in it that
+  /// the later one doesn't have stays as a conflict copy. Otherwise that phone's text would be gone, with
+  /// nothing to tell.
+  ///
+  /// ★ Also when this phone has the same text: it may be the one that sent the earlier file, and then the
+  ///   later file's text replaces it here too in this very pass (nothing changed here since it was sent).
+  ///   The copy's id comes from the text's version, so a pass tried again, or the other phone doing the
+  ///   same, keeps one copy, not one each time.
+  Future<void> _keepDoubleText(CloudStore cloud, CloudFile earlier, CloudFile later) async {
+    final m = await _read(cloud, earlier);
+    final gone = m == null ? null : _decodeNote(m);
+    if (gone == null || gone.deleted) return;
+    final kept = await _read(cloud, later);
+    final other = kept == null ? null : _decodeNote(kept);
+    if (other != null && other.title == gone.title && other.body == gone.body) return;
+    await store.addConflictCopy(gone, id: _copyIdFor(gone));
+  }
+
+  /// An id shaped like the app's own (UUID v4), the same for the same version of a note's text.
+  static String _copyIdFor(NoteRow n) {
+    final b = sha1.convert(utf8.encode('conflict:${n.id}:${n.contentRev}')).bytes.sublist(0, 16);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    final h = [for (final x in b) x.toRadixString(16).padLeft(2, '0')].join();
+    return '${h.substring(0, 8)}-${h.substring(8, 12)}-${h.substring(12, 16)}-${h.substring(16, 20)}-${h.substring(20)}';
+  }
 
   static Map<String, CloudFile> _named(Map<String, CloudFile> files, String prefix) => {
         for (final e in files.entries)
@@ -199,7 +227,7 @@ extension _SyncNotes on SyncEngine {
       if (remote.contentRev != f.props['c'] || remote.metaRev != f.props['m']) {
         // Written again since the listing, maybe together with a copy the listing doesn't show: see below.
         complete = false;
-        _again = true;
+        _againForCloud();
         return;
       }
       down++;
@@ -251,14 +279,27 @@ extension _SyncNotes on SyncEngine {
       // Asked once more right before overwriting: another phone may have sent its version meanwhile.
       if (file != null && await _movedOn(cloud, file, row)) {
         complete = false;
-        _again = true;
+        _againForCloud();
         return;
       }
       final bytes = _bytes(_encodeNote(row));
       final props = {'c': row.contentRev, 'm': row.metaRev, 'd': row.deleted ? '1' : '0', 'u': '${row.updatedAt > row.metaAt ? row.updatedAt : row.metaAt}'};
-      file == null
-          ? await cloud.createAppData('$notePrefix${row.id}.json', bytes, props: props)
-          : await cloud.updateAppData(file.id, bytes, props: props);
+      if (file == null) {
+        await cloud.createAppData('$notePrefix${row.id}.json', bytes, props: props);
+      } else {
+        await cloud.updateAppData(file.id, bytes, props: props);
+        // ★ Drive can't make a write wait for the version read just before: another phone may have written
+        //   between the two. When that write came after this one, the cloud has its version, not this one;
+        //   this phone's is not taken as sent, so the next pass brings that version in and keeps both texts.
+        //   Not covered: the other phone wrote and looked again before this write, all between this phone's
+        //   check and its write. Then this write replaces it unseen. The look narrows the window, no more.
+        final now = await cloud.metadata(file.id);
+        if (now == null || now.props['c'] != row.contentRev || now.props['m'] != row.metaRev) {
+          complete = false;
+          _againForCloud();
+          return;
+        }
+      }
       await _agreed(row.id, row.contentRev, row.metaRev);
       up++;
     }
@@ -488,6 +529,18 @@ extension _SyncNotes on SyncEngine {
       ('user_name', Keys.userName, SyncKeys.userNameAt),
       ('default_notebook', Keys.defaultNotebook, Keys.defaultNotebookAt),
     ];
+    // What this phone has, read once now: a name saved while the file goes up must not count as sent.
+    final local = <(Object?, Object?)>[];
+    for (final (_, key, atKey) in parts) {
+      final value = await store.getSetting(key);
+      // As the merge below counts it: no time is 0, and without a value the time says nothing.
+      local.add(value == null ? (null, null) : (value, int.tryParse(await store.getSetting(atKey) ?? '') ?? 0));
+    }
+    String known(String id, String? md5, List<(Object?, Object?)> values) =>
+        '$id/$md5/${[for (final (v, at) in values) '$v@$at'].join('|')}';
+    // The same file with the same content as last time (its MD5: the time in its properties is only the
+    // latest of two), and nothing changed here since: nothing to read.
+    if (file != null && file.md5 != null && known(file.id, file.md5, local) == _profileKnown) return;
     final there = file == null ? null : await _read(cloud, file);
     if (file != null && there == null) return;
     final out = <String, Object?>{'v': format};
@@ -510,10 +563,16 @@ extension _SyncNotes on SyncEngine {
         if (cloudValue != value || cloudAt != at) send = true;
       }
     }
-    if (!send) return;
+    // What both have now, as merged in this pass.
+    final merged = [for (final (name, _, _) in parts) (out[name], out['${name}_at'])];
+    if (!send) {
+      _profileKnown = file?.md5 == null ? null : known(file!.id, file.md5, merged);
+      return;
+    }
     final props = {'u': '$latest'};
-    file == null
+    final sent = file == null
         ? await cloud.createAppData(profileName, _bytes(out), props: props)
         : await cloud.updateAppData(file.id, _bytes(out), props: props);
+    _profileKnown = sent.md5 == null ? null : known(sent.id, sent.md5, merged);
   }
 }

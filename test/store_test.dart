@@ -47,6 +47,39 @@ void main() {
   Future<NoteRow> row(String id) =>
       (store.db.select(store.db.notes)..where((t) => t.id.equals(id))).getSingle();
 
+  test('a setting set to what it is already isn\'t written again: nothing watching starts over', () async {
+    final seen = <Map<String, String>>[];
+    final watching = store.watchSettings().listen(seen.add);
+    await pumpEventQueue();
+    await store.setSetting('k', 'v');
+    await pumpEventQueue();
+    final after = seen.length;
+    await store.setSetting('k', 'v');
+    await store.setSetting('missing', null);
+    await pumpEventQueue();
+    expect(seen.length, after);
+    await store.setSetting('k', 'w');
+    await pumpEventQueue();
+    expect(seen.last, {'k': 'w'});
+    await watching.cancel();
+  });
+
+  test('the time put on a note going into the trash is the later of this phone\'s clock and the server\'s', () async {
+    Future<int> trashedNow() async {
+      final n = await add('垃圾');
+      await store.trashNotes([n.id]);
+      return (await (store.db.select(store.db.notes)..where((t) => t.id.equals(n.id))).getSingle()).trashedAt!;
+    }
+
+    final day = const Duration(days: 1).inMilliseconds;
+    // This phone's clock is 40 days behind: other phones would find the note a month old at once.
+    await store.noteServerTime(TimeRules.now().add(const Duration(days: 40)));
+    expect(await trashedNow(), greaterThan(TimeRules.nowMs() + 39 * day));
+    // A server telling an old time can't bring the emptying forward.
+    await store.noteServerTime(TimeRules.now().subtract(const Duration(days: 40)));
+    expect(await trashedNow(), greaterThanOrEqualTo(TimeRules.nowMs() - day));
+  });
+
   group('saving', () {
     test('an empty title is fine, an empty note is not', () async {
       expect((await add('', body: text('買牛奶'))).title, '');

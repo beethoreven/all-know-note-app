@@ -52,6 +52,12 @@ extension SyncMedia on SyncEngine {
     }
   }
 
+  /// Whether the cloud has [file] itself: a copy that tells its MD5, and the same one.
+  Future<bool> _sameInCloud(CloudStore cloud, MediaFile f, File file) async {
+    final copy = await _cloudCopy(cloud, f);
+    return copy != null && copy.md5 != null && copy.md5 == await _md5Of(file);
+  }
+
   /// [still]: whether a file is to go, asked right before it does.
   Future<void> _end(List<MediaFile> files, Future<bool> Function(MediaFile f) still) async {
     final cloud = _cloud(interactive: false);
@@ -59,7 +65,9 @@ extension SyncMedia on SyncEngine {
     var kept = 0;
     await together(files, _uploadsAtOnce, (f) async {
       try {
-        final needless = !used.containsKey(f.id) || await _cloudCopy(cloud, f) != null;
+        // ★ The cloud's copy must be this one, as when the phone's own goes (_freeLocal): a copy of the same
+        //   name that is another file, or tells no MD5, would leave no copy of this one anywhere.
+        final needless = !used.containsKey(f.id) || await _sameInCloud(cloud, f, store.cachedFile(f));
         // Looked at only now: asking took a while, and it may have been opened meanwhile.
         if (playing.contains(f.id) || !await still(f)) return;
         if (needless) {
@@ -195,8 +203,7 @@ extension SyncMedia on SyncEngine {
       await store.forgetMediaCloud(f.id);
       return false;
     }
-    await _freeLocal(f, copy.md5);
-    return true;
+    return _freeLocal(f, copy.md5);
   }
 
   /// Gives up the phone's own file (Store.giveUpOwn), and only when [cloudMd5] — what the cloud itself
@@ -204,16 +211,29 @@ extension SyncMedia on SyncEngine {
   ///
   /// ★ The cloud's copy is the only one from here on. Nothing reported means nothing was checked: the
   ///   phone's copy stays, and the next pass asks again (_freeIfInCloud).
-  Future<void> _freeLocal(MediaFile f, String? cloudMd5) async {
+  ///
+  /// false when the cloud's copy turned out to be another file: then the phone's is to go up.
+  Future<bool> _freeLocal(MediaFile f, String? cloudMd5) async {
     final file = store.mediaFile(f);
-    if (!await file.exists()) return store.setMediaLocal(f.id, false);
-    if (cloudMd5 == null || await _md5Of(file) != cloudMd5) {
-      AppLog.warn('sync.media_kept', {'kind': f.kind.code, 'checked': cloudMd5 != null});
-      return;
+    if (!await file.exists()) {
+      await store.setMediaLocal(f.id, false);
+      return true;
+    }
+    if (cloudMd5 == null) {
+      AppLog.warn('sync.media_kept', {'kind': f.kind.code, 'checked': false});
+      return true;
+    }
+    if (await _md5Of(file) != cloudMd5) {
+      // The cloud's file is another one (one of the same name, or damaged): the phone's goes up again, as
+      // when a cached one is found so (_end). Kept until then; read through only this once.
+      AppLog.warn('sync.media_kept', {'kind': f.kind.code, 'checked': true});
+      await store.forgetMediaCloud(f.id);
+      return false;
     }
     // Being played: its file is read again all the time. It goes with a later pass.
-    if (playing.contains(f.id)) return;
+    if (playing.contains(f.id)) return true;
     await store.giveUpOwn(f);
+    return true;
   }
 
   // ── In step with the notes ─────────────────────────────────
@@ -283,7 +303,7 @@ extension SyncMedia on SyncEngine {
     }
     await store.setSetting(SyncKeys.mediaLost, lost == 0 ? null : '$lost');
     await store.setSetting(SyncKeys.reconciledDay, today);
-    if (again > 0) _again = true;
+    if (again > 0) _againForCloud();
     AppLog.info('sync.reconciled', {'cleared': cleared, 'restored': restored, 'again': again, 'lost': lost});
   }
 

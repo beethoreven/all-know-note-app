@@ -67,9 +67,16 @@ class Store {
       (await (db.select(db.settings)..where((t) => t.key.equals(key))).getSingleOrNull())?.value;
 
   /// Stores a setting; null deletes it.
-  Future<void> setSetting(String key, String? value) => value == null
-      ? deleteSetting(key)
-      : db.into(db.settings).insertOnConflictUpdate(SettingsCompanion.insert(key: key, value: value));
+  ///
+  /// The same value again isn't written: every write starts over whatever watches the settings (the note
+  /// lists, the reminders, the screens), and the sync and the daily check note down a lot that rarely
+  /// changes. Read and written in one transaction, so a later call can't be skipped for an earlier one.
+  Future<void> setSetting(String key, String? value) => db.transaction(() async {
+        if (await getSetting(key) == value) return;
+        value == null
+            ? await deleteSetting(key)
+            : await db.into(db.settings).insertOnConflictUpdate(SettingsCompanion.insert(key: key, value: value));
+      });
 
   Future<void> deleteSetting(String key) => (db.delete(db.settings)..where((t) => t.key.equals(key))).go();
 
@@ -373,12 +380,17 @@ class Store {
   static const conflictSuffix = '（衝突副本）';
 
   /// Keeps the content of [of] as a note of its own, next to the one that wins.
-  Future<String> addConflictCopy(NoteRow of) async {
-    final id = newId(), now = TimeRules.nowMs();
+  ///
+  /// [id]: the copy's id when it must be the same however often it is made (a pass that is tried again,
+  /// two phones keeping the same text): one that is there already stays as it is.
+  Future<String> addConflictCopy(NoteRow of, {String? id}) async {
+    final copyId = id ?? newId(), now = TimeRules.nowMs();
     const room = Limits.titleMaxChars - conflictSuffix.length;
     final base = of.title.isEmpty ? NoteBody.plainText(of.body).split('\n').first.trim() : of.title;
-    await db.into(db.notes).insert(bodyColumns(of.body).copyWith(
-          id: Value(id),
+    await db.into(db.notes).insert(
+        mode: id == null ? InsertMode.insert : InsertMode.insertOrIgnore,
+        bodyColumns(of.body).copyWith(
+          id: Value(copyId),
           notebookId: Value(of.notebookId),
           title: Value('${TextRules.take(base, room)}$conflictSuffix'),
           tags: Value(of.tags),
@@ -389,7 +401,7 @@ class Store {
           metaRev: Value(newId()),
         ));
     AppLog.info('store.conflict_copy');
-    return id;
+    return copyId;
   }
 
   /// Changes what isn't content: notebook, star, tags, reminder, trash. Doesn't count as an edit.
@@ -414,12 +426,19 @@ class Store {
 
   Future<void> setReminder(String id, int? at) => changeNotes([id], NotesCompanion(remindAt: Value(at)));
 
-  Future<void> trashNotes(Iterable<String> ids) => db.transaction(() async {
-        await changeNotes(ids, NotesCompanion(trashedAt: Value(TimeRules.nowMs())));
-        for (final id in ids) {
-          await deleteDraft(editDraftKey(id));
-        }
-      });
+  /// ★ The time put on them is the later of this phone's clock and the server's: other phones count 30 days
+  ///   from it, and a phone whose clock runs behind would otherwise put one there that they find a month
+  ///   old, and delete for good at once. Never the earlier: the server may only hold the emptying back.
+  Future<void> trashNotes(Iterable<String> ids) async {
+    final local = TimeRules.nowMs(), byServer = await _byServerClock(local);
+    final at = byServer != null && byServer > local ? byServer : local;
+    await db.transaction(() async {
+      await changeNotes(ids, NotesCompanion(trashedAt: Value(at)));
+      for (final id in ids) {
+        await deleteDraft(editDraftKey(id));
+      }
+    });
+  }
 
   Future<void> restoreNotes(Iterable<String> ids) =>
       changeNotes(ids, const NotesCompanion(trashedAt: Value(null)));
@@ -447,8 +466,14 @@ class Store {
   );
 
   /// Deletes for good what has been in the trash for [Timing.trashKeep].
+  ///
+  /// ★ Judged by the server's clock where this phone's may be wrong ([_trashNow]): a phone whose clock
+  ///   runs a month fast would otherwise delete for good, on every phone, what another one has only just
+  ///   put in the trash. A time in the trash later than now counts for nothing (it is never older).
   Future<void> emptyOldTrash() async {
-    final before = TimeRules.nowMs() - Timing.trashKeep.inMilliseconds;
+    final now = await _trashNow();
+    if (now == null) return;
+    final before = now - Timing.trashKeep.inMilliseconds;
     final due = [
       for (final r in await (db.selectOnly(db.notes)
             ..addColumns([db.notes.id])
@@ -460,6 +485,61 @@ class Store {
     await deleteForGood(due);
     AppLog.info('store.trash_emptied', {'n': due.length});
   }
+
+  /// How long a reading of the server's clock is trusted to correct this phone's: the daily check reads it
+  /// again each day the app is used. Older, the phone's clock may have been changed since.
+  static const serverClockTrusted = Duration(days: 3);
+
+  /// The server's clock as the daily check last read it, beside this phone's at that moment. In files/,
+  /// not files/db/: it says something about this phone only, so it doesn't come back with a backup.
+  File get _serverClockFile => File('${filesDir.path}/server_clock.json');
+
+  Future<void> noteServerTime(DateTime server) async {
+    final f = _serverClockFile;
+    await f.parent.create(recursive: true);
+    final tmp = File('${f.path}.tmp');
+    await tmp.writeAsString(jsonEncode({'server': server.millisecondsSinceEpoch, 'local': TimeRules.nowMs()}), flush: true);
+    await tmp.rename(f.path);
+  }
+
+  Future<({int server, int local})?> _serverClock() async {
+    try {
+      final m = jsonDecode(await _serverClockFile.readAsString()) as Map;
+      final server = m['server'], local = m['local'];
+      return server is int && local is int ? (server: server, local: local) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// [local] by the server's clock, when it was read lately enough to vouch for this phone's; else null.
+  Future<int?> _byServerClock(int local) async {
+    final clock = await _serverClock();
+    if (clock == null) return null;
+    final since = local - clock.local;
+    if (since <= -const Duration(hours: 1).inMilliseconds || since >= serverClockTrusted.inMilliseconds) return null;
+    return local + clock.server - clock.local;
+  }
+
+  /// "Now" for the trash, in ms; null: nothing can be emptied for now.
+  ///
+  /// ★ The server's clock may only hold the emptying back, never bring it forward (the earlier of the two
+  ///   clocks): a wrong or compromised server must not empty every phone's trash.
+  Future<int?> _trashNow() async {
+    final local = TimeRules.nowMs();
+    final byServer = await _byServerClock(local);
+    if (byServer != null) return byServer < local ? byServer : local;
+    final clock = await _serverClock();
+    // No note from another phone (sync of notes off): this phone's clock put them all in the trash.
+    if (await getSetting(_syncNotesKey) != '1') return local;
+    // From other phones, and this phone's clock not vouched for lately (set forward or back since, or a
+    // restored phone that hasn't checked yet): only what was due when the server last told the time,
+    // nothing when it never did. The rest goes after the next daily check.
+    return clock == null ? null : (clock.server < local ? clock.server : local);
+  }
+
+  /// SyncKeys.notes (services/sync_engine.dart), which the data layer doesn't import.
+  static const _syncNotesKey = 'sync_notes';
 
   /// Whether any note holds something this version can't read ([NoteBody.hasUnknown]).
   Future<bool> anyUnknown() async => (await (db.selectOnly(db.notes)

@@ -99,10 +99,17 @@ class SyncEngine extends ChangeNotifier {
     this.retryPause = const Duration(seconds: 2),
     this.imageLimit = ImageSpec.loadTimeout,
     this.fileLimit = VideoSpec.loadTimeout,
+    bool Function()? inFront,
   })  : _cloud = cloud, // ignore: prefer_initializing_formals
-        _onWifi = onWifi ?? _always;
+        _onWifi = onWifi ?? _always,
+        _inFront = inFront ?? _yes;
 
   static Future<bool> _always() async => true;
+  static bool _yes() => true;
+
+  /// Whether the app is in front. The retry after a failure waits for that: returning to the app syncs
+  /// anyway, and in the background a pass would only use the battery and the network.
+  final bool Function() _inFront;
 
   /// Whether the phone is on Wi‑Fi now (network.dart). Only asked when
   /// 「只在 Wi‑Fi 上傳圖片與影片」 is on and there is something to upload.
@@ -142,6 +149,27 @@ class SyncEngine extends ChangeNotifier {
   SyncState state = SyncState.idle;
   String? lastError;
   bool _again = false;
+
+  /// This pass found the cloud changing under it and asked for another itself ([_againForCloud]).
+  bool _cloudMoved = false;
+
+  /// Somebody asked for a pass while this one ran (a note saved, a switch turned): that one always runs.
+  bool _askedMeanwhile = false;
+
+  /// Passes in a row that asked for another themselves. A file that always reads as changed (broken, or
+  /// written by something else) would otherwise keep the sync going round for as long as the app is open.
+  int _cloudMovedRuns = 0;
+  static const _cloudMovedMost = 3;
+
+  /// The profile file as last read or written (its id and version) with what this phone had then: the
+  /// same again needs no download (_SyncNotes._syncProfile).
+  String? _profileKnown;
+
+  /// Another pass, because the cloud changed while this one ran.
+  void _againForCloud() {
+    _again = true;
+    _cloudMoved = true;
+  }
   DateTime? _lastRun;
   Timer? _retry;
   int _retries = 0;
@@ -300,9 +328,12 @@ class SyncEngine extends ChangeNotifier {
     // Taken before the first await, so two callers can't both start a pass.
     if (_held) {
       _again = true;
+      _askedMeanwhile = true;
       return;
     }
     _held = true;
+    _cloudMoved = false;
+    _askedMeanwhile = false;
     try {
       final user = auth.user;
       if (user == null) return;
@@ -313,7 +344,7 @@ class SyncEngine extends ChangeNotifier {
         return;
       }
       if (await store.getSetting(SyncKeys.account) != user.sub) {
-        _fail('目前登入的帳號跟雲端同步的帳號不同，請換回原本的帳號');
+        await _fail('目前登入的帳號跟雲端同步的帳號不同，請換回原本的帳號');
         return;
       }
       state = SyncState.running;
@@ -332,20 +363,27 @@ class SyncEngine extends ChangeNotifier {
         if (complete) await _reconcile(cloud, now: interactive);
         state = SyncState.ok;
         lastError = null;
-        _retries = 0;
+        // Not while the cloud keeps changing under the passes: the retries are what is left then, and
+        // their limit must hold (see the end of syncNow).
+        if (!_cloudMoved) {
+          _retries = 0;
+          // A retry still waiting has nothing left to do.
+          _retry?.cancel();
+          _retry = null;
+        }
         await store.setSetting(SyncKeys.lastOk, '${DateTime.now().millisecondsSinceEpoch}');
         await store.setSetting(SyncKeys.lastError, null);
         AppLog.info('sync.ok', {'complete': complete});
       } on DriveNotAuthorized {
-        _fail('需要雲端硬碟的權限，請到 App 設定按「現在同步」');
+        await _fail('需要雲端硬碟的權限，請到 App 設定按「現在同步」');
       } on NotSignedIn {
-        _fail('請先用 Google 帳號登入');
+        await _fail('請先用 Google 帳號登入');
       } on CloudError catch (e) {
-        _fail(e.message);
+        await _fail(e.message);
         _scheduleRetry();
       } catch (e, st) {
         AppLog.error('sync.error', e, st);
-        _fail('同步沒有成功，稍後會自動重試');
+        await _fail('同步沒有成功，稍後會自動重試');
         _scheduleRetry();
       } finally {
         if (state == SyncState.running) state = SyncState.error;
@@ -354,18 +392,35 @@ class SyncEngine extends ChangeNotifier {
       _release();
       notifyListeners();
     }
-    if (_again) {
-      _again = false;
-      await syncNow();
+    if (!_again) {
+      _cloudMovedRuns = 0;
+      return;
     }
+    if (!_cloudMoved || _askedMeanwhile) {
+      _cloudMovedRuns = 0;
+    } else if (++_cloudMovedRuns > _cloudMovedMost) {
+      // Not at once again: the retry, a later return to the app or the next change will.
+      _again = false;
+      _cloudMovedRuns = 0;
+      AppLog.warn('sync.again_stopped');
+      _scheduleRetry();
+      return;
+    }
+    _again = false;
+    await syncNow();
   }
 
-  void _fail(String message) {
+  Future<void> _fail(String message) async {
     state = SyncState.error;
     lastError = message;
-    unawaited(store.setSetting(SyncKeys.lastError, message));
     AppLog.warn('sync.failed');
     notifyListeners();
+    // Waited for: the pass isn't over until what it says is stored.
+    try {
+      await store.setSetting(SyncKeys.lastError, message);
+    } catch (e) {
+      AppLog.warn('sync.error_not_stored', {'type': e.runtimeType.toString()});
+    }
   }
 
   /// Every 5 minutes after a failure, at most 10 times per half day, while the app is open.
@@ -376,7 +431,9 @@ class SyncEngine extends ChangeNotifier {
     }
     if (_retries >= Timing.syncRetriesPerHalfDay || (_retry?.isActive ?? false)) return;
     _retries++;
-    _retry = Timer(Timing.syncRetryInterval, () => unawaited(syncNow()));
+    _retry = Timer(Timing.syncRetryInterval, () {
+      if (_inFront()) unawaited(syncNow());
+    });
   }
 
   @override

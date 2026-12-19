@@ -423,8 +423,9 @@ class ExportService {
     for (final m in (data['notes']! as List).whereType<Map>()) {
       final id = m['id'], body = m['body'], updatedAt = m['updated_at'];
       if (id is! String || !MediaFile.isId(id) || body is! String || updatedAt is! int) continue;
-      final had = await (db.select(db.notes)..where((t) => t.id.equals(id))).getSingleOrNull();
-      if (had != null && !had.deleted && had.updatedAt >= updatedAt) {
+      Future<NoteRow?> current() => (db.select(db.notes)..where((t) => t.id.equals(id))).getSingleOrNull();
+      bool newerHere(NoteRow? had) => had != null && !had.deleted && had.updatedAt >= updatedAt;
+      if (newerHere(await current())) {
         kept++;
         continue;
       }
@@ -455,14 +456,25 @@ class ExportService {
         metaAt: Value(now),
         metaRev: Value(Store.newId()),
       );
-      had == null
-          ? await db.into(db.notes).insert(row)
-          : await (db.update(db.notes)..where((t) => t.id.equals(id))).write(row);
-      // Only now that a note uses them: until then their being new keeps them (Store.cleanupMedia).
-      for (final f in broughtIn) {
-        await store.markUnseen(f);
+      // ★ Read again and written in one: the sync may have brought this note in or changed it while the
+      //   files came in, and its version must not be overwritten unseen (nor be the newer one kept).
+      final had = await db.transaction(() async {
+        final had = await current();
+        if (newerHere(had)) return null;
+        had == null
+            ? await db.into(db.notes).insert(row)
+            : await (db.update(db.notes)..where((t) => t.id.equals(id))).write(row);
+        // Only now that a note uses them: until then their being new keeps them (Store.cleanupMedia).
+        for (final f in broughtIn) {
+          await store.markUnseen(f);
+        }
+        return (had,);
+      });
+      if (had == null) {
+        kept++;
+        continue;
       }
-      had == null || had.deleted ? added++ : updated++;
+      had.$1 == null || had.$1!.deleted ? added++ : updated++;
     }
     final name = data['user_name'], chosen = books[data['default_notebook']];
     if (name is String && name.trim().isNotEmpty && await store.getSetting(Keys.userName) == null) {
