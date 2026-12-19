@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:all_know_note/core/log.dart';
 import 'package:all_know_note/services/account_wipe.dart';
 import 'package:all_know_note/services/auth_service.dart';
+import 'package:all_know_note/services/export_service.dart';
 import 'package:all_know_note/state/providers.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -46,7 +47,12 @@ void main() {
   appTest('刪除期間整個畫面只有「正在登出」，刪完才出現第一次開啟的畫面', (tester) async {
     final store = await pumpApp(tester, signedIn: true, before: (s) => addNote(s, '只在手機上'));
     final hold = Completer<void>();
-    read<AccountWipe>(tester, accountWipeProvider).afterTables = () => hold.future;
+    var importStarted = true;
+    read<AccountWipe>(tester, accountWipeProvider).afterTables = () {
+      // An import asked for now: refused, the deletion would take its notes with it.
+      importStarted = read<ExportService>(tester, exportServiceProvider).begin('正在匯入，請勿關閉 App');
+      return hold.future;
+    };
     await signOutTapped(tester);
     await tester.tap(find.text('刪除並登出'));
     for (var i = 0; i < 30; i++) {
@@ -57,6 +63,7 @@ void main() {
     expect(find.text('正在登出並刪除手機上的資料，請勿關閉 App…'), findsOneWidget);
     expect(find.text('設定名字'), findsNothing);
     expect(find.byTooltip('用 Google 帳號登入'), findsNothing);
+    expect(importStarted, isFalse);
     hold.complete();
     await settle(tester);
     expect(find.text('設定名字'), findsOneWidget);

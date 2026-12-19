@@ -422,7 +422,7 @@ Future<bool> signOutFlow(BuildContext context, WidgetRef ref, {bool afterRevoke 
     // Signed out by now, or not at all; what is left of the deletion goes at the next start. (The service,
     // not a provider: the widget that asked may be gone with the main screen.)
     final out = auth.user == null;
-    say(out ? '已登出，但手機上的資料沒有刪除完，下次開啟 App 時會繼續刪除' : '沒有登出，請稍後再試');
+    say(out ? '已登出，但手機上的資料還沒刪除完，請按「重試」' : '沒有登出，請稍後再試');
     return out;
   } finally {
     // A sub-page (a notebook of the account, say) isn't what the next one to use the phone opens onto.

@@ -230,8 +230,12 @@ class SyncEngine extends ChangeNotifier {
   bool _held = false;
   Completer<void>? _released;
 
+  /// ★ The look and the taking in one go, with no await between them: waiting for [whenIdle] and taking
+  ///   it afterwards left a moment in which a pass asked for meanwhile could take it too.
   Future<void> _hold() async {
-    await whenIdle();
+    while (_held) {
+      await (_released ??= Completer<void>()).future;
+    }
     _held = true;
   }
 
@@ -363,7 +367,7 @@ class SyncEngine extends ChangeNotifier {
   /// ★ Asked with another account, Drive answers "not found" for every file, as if all were deleted.
   Future<bool> _rightAccount() async {
     final account = await store.getSetting(SyncKeys.account);
-    return account == null || account == auth.user?.sub;
+    return account == null || account == _user?.sub;
   }
 
   // ── Running ────────────────────────────────────────────────
@@ -377,6 +381,9 @@ class SyncEngine extends ChangeNotifier {
 
   /// One sync pass. Never shows a Google screen unless [interactive] (a user tap).
   Future<void> syncNow({bool interactive = false}) async {
+    // Signing out is stopping the engine (stoppedFor): no pass after the one it waits for, not even one
+    // asked for while that one ran.
+    if (_stopping) return;
     // Taken before the first await, so two callers can't both start a pass.
     if (_held) {
       _again = true;
@@ -388,7 +395,7 @@ class SyncEngine extends ChangeNotifier {
     _askedMeanwhile = false;
     _lastPassOk = false;
     try {
-      final user = auth.user;
+      final user = _user;
       if (user == null) return;
       // Signing out is deleting this phone's data, or was cut off doing it (AccountWipe): with the notes
       // going, a pass would take what the cloud has for unused.
@@ -546,13 +553,16 @@ class SyncEngine extends ChangeNotifier {
   ///   by a time limit and still going) doesn't put its file in place any more ([_generation]), and none
   ///   starts meanwhile ([_stopping]): what the account had must not turn up after the wipe.
   Future<void> stoppedFor(Future<void> Function() work, {LeftOnPhone? shown}) async {
+    // ★ Everything stops at once, before anything is waited for: new passes (also one asked for while the
+    //   running one ends), the retry, new downloads. Only then the pass under way is waited for.
     _stopping = true;
+    _again = false;
+    _retry?.cancel();
+    _retry = null;
     try {
       await _hold();
       // From here on what downloads land is deleted with the rest, or doesn't land at all.
       _generation++;
-      _retry?.cancel();
-      _retry = null;
       try {
         if (shown != null && (await _leftHere()).isMoreThan(shown)) throw const SignOutChanged();
         await work();
@@ -566,6 +576,18 @@ class SyncEngine extends ChangeNotifier {
       notifyListeners();
     }
   }
+
+  /// Tests: passes and downloads go on as if this account were signed in when nobody is, so that what
+  /// keeps them from the cloud while signing out is seen to be the engine being stopped, and
+  /// [Keys.clearing], not merely the account being gone.
+  @visibleForTesting
+  SignedInUser? debugSignedInEvenSignedOut;
+
+  /// Tests: forgets when the last pass ran, so that [maybeSync] isn't held back by its minimum interval.
+  @visibleForTesting
+  void debugForgetLastRun() => _lastRun = null;
+
+  SignedInUser? get _user => auth.user ?? debugSignedInEvenSignedOut;
 
   /// [stoppedFor] is running.
   bool _stopping = false;

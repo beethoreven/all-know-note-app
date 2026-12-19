@@ -526,7 +526,7 @@ extension SyncMedia on SyncEngine {
 
   Future<Fetched> _tryFetch(
       MediaFile f, File target, int tries, void Function(int received, int? total)? onProgress) async {
-    if (auth.user == null || _stopping) return Fetched.signedOut;
+    if (_user == null || _stopping || await store.getSetting(Keys.clearing) != null) return Fetched.signedOut;
     if (!await _rightAccount()) return Fetched.otherAccount;
     for (var n = 1;; n++) {
       try {

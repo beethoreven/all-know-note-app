@@ -48,6 +48,8 @@ void main() {
     expect(done(), isTrue);
   }
 
+  const notCleared = '已經登出，但這支手機上的資料還沒刪除完。刪除完之後才能繼續使用。';
+
   Future<void> signOutTapped(WidgetTester tester) async {
     await tap(tester, find.byType(CircleAvatar));
     await tap(tester, '登出');
@@ -107,13 +109,24 @@ void main() {
       expect(await titles(tester, store), ['還沒登入時寫的']);
     });
 
-    appTest('正在登出並刪除資料時（或開 App 時還沒刪完）：不能登入', (tester) async {
-      GoogleSignInPlatform.instance = SigningGoogle(me);
-      final store = await pumpApp(tester, settings: {'sign_out_wipe_pending': '1'});
-      await tap(tester, find.byTooltip('用 Google 帳號登入'));
-      expect(find.text('正在登出並刪除手機上的資料，請等它完成再登入'), findsOneWidget);
+    appTest('開 App 時還有沒刪完的登出：整個 App 停在那一頁，不能登入、不能看或寫筆記；按「重試」先登出再刪完', (tester) async {
+      final store = await pumpApp(tester,
+          signedIn: true,
+          settings: {'sign_out_wipe_pending': '1', SyncKeys.notes: '1', SyncKeys.account: me.sub},
+          before: (s) => addNote(s, '前一個帳號的'));
+      expect(find.text(notCleared), findsOneWidget);
+      expect(find.text('前一個帳號的'), findsNothing);
+      expect(find.byTooltip('新增筆記'), findsNothing);
+      expect(find.byTooltip('用 Google 帳號登入'), findsNothing);
+      await tap(tester, '重試');
+      for (var i = 0; i < 20 && find.text('設定名字').evaluate().isEmpty; i++) {
+        await settle(tester);
+      }
+      expect(find.text('設定名字'), findsOneWidget);
+      expect(await notesIn(tester, store), isEmpty);
       expect(await setting(tester, store, 'auth_user'), isNull);
-      await tester.pump(const Duration(seconds: 6));
+      expect(await setting(tester, store, SyncKeys.notes), isNull);
+      expect(await setting(tester, store, 'sign_out_wipe_pending'), isNull);
     });
 
     appTest('舊版升級上來、已經登入：主人設成目前的帳號', (tester) async {
@@ -291,12 +304,53 @@ void main() {
       expect(find.text('前一個帳號的'), findsNothing);
     });
 
-    appTest('這支手機的設定（主題）留著', (tester) async {
-      final store = await pumpApp(tester, signedIn: true, settings: {Keys.theme: 'dark', Keys.reminders: '0'});
+    appTest('刪除失敗：整個 App 停在「還沒刪除完」，看不到舊筆記、不能寫新的；恢復後按「重試」刪完', (tester) async {
+      late _FailingStore failing;
+      final store = await pumpApp(tester,
+          signedIn: true,
+          before: (s) => addNote(s, '前一個帳號的'),
+          storeOf: (db, files, cache) => failing = _FailingStore(db, filesDir: files, cacheDir: cache));
+      failing.failures = 2;
+      await signOutTapped(tester);
+      await tap(tester, '刪除並登出');
+      for (var i = 0; i < 20 && find.text(notCleared).evaluate().isEmpty; i++) {
+        await settle(tester);
+      }
+      expect(find.text(notCleared), findsOneWidget);
+      expect(find.text('前一個帳號的'), findsNothing);
+      expect(find.byTooltip('新增筆記'), findsNothing);
+      expect(find.text('設定名字'), findsNothing);
+      expect(read<AuthService>(tester, authServiceProvider).user, isNull, reason: 'signed out before deleting');
+      expect(await titles(tester, store), ['前一個帳號的'], reason: 'not deleted yet');
+      await tap(tester, '重試');
+      for (var i = 0; i < 20 && find.text('設定名字').evaluate().isEmpty; i++) {
+        await settle(tester);
+      }
+      expect(find.text('設定名字'), findsOneWidget);
+      expect(await notesIn(tester, store), isEmpty);
+    });
+
+    appTest('問要不要刪的時候有匯入開始了：按下刪除也不刪、不登出', (tester) async {
+      final store = await pumpApp(tester, signedIn: true, before: (s) => addNote(s, '只在手機上'));
+      await signOutTapped(tester);
+      final export = read<ExportService>(tester, exportServiceProvider);
+      expect(export.begin('正在匯入，請勿關閉 App'), isTrue);
+      await tap(tester, '刪除並登出');
+      expect(find.text('正在匯出或匯入，請等它完成再登出'), findsOneWidget);
+      expect(await titles(tester, store), ['只在手機上']);
+      expect(read<AuthService>(tester, authServiceProvider).user, isNotNull);
+      export.end();
+      await tester.pump(const Duration(seconds: 6));
+    });
+
+    appTest('這支手機的設定（主題、要不要跳提醒、只在 Wi‑Fi 上傳）留著', (tester) async {
+      final store = await pumpApp(tester,
+          signedIn: true, settings: {Keys.theme: 'dark', Keys.reminders: '0', SyncKeys.mediaWifiOnly: '1'});
       await signOutTapped(tester);
       await wipeBy(tester, '刪除並登出');
       expect(await setting(tester, store, Keys.theme), 'dark');
       expect(await setting(tester, store, Keys.reminders), '0');
+      expect(await setting(tester, store, SyncKeys.mediaWifiOnly), '1');
     });
   });
 
@@ -311,4 +365,20 @@ void main() {
     expect(await notesIn(tester, store), isEmpty);
     expect(notifications.pending, isEmpty);
   });
+}
+
+/// A store whose deletion of everything fails [failures] times first, as a database that can't be written.
+class _FailingStore extends Store {
+  _FailingStore(super.db, {required super.filesDir, super.cacheDir});
+
+  int failures = 0;
+
+  @override
+  Future<void> deleteAllLocalData({required Set<String> keep}) async {
+    if (failures > 0) {
+      failures--;
+      throw StateError('database is locked');
+    }
+    return super.deleteAllLocalData(keep: keep);
+  }
 }

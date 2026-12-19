@@ -71,11 +71,13 @@ Future<Store> pumpApp(
   Map<String, String> settings = const {},
   Size size = const Size(1080, 2400),
   ApiClient Function(AuthService auth)? api,
+  Store Function(AppDb db, Directory filesDir, Directory cacheDir)? storeOf,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 3;
   addTearDown(tester.view.reset);
-  final store = Store(AppDb(NativeDatabase.memory()), filesDir: Directory('${dir.path}/files'), cacheDir: Directory('${dir.path}/cache'));
+  final store = (storeOf ?? (db, files, cache) => Store(db, filesDir: files, cacheDir: cache))(
+      AppDb(NativeDatabase.memory()), Directory('${dir.path}/files'), Directory('${dir.path}/cache'));
   final auth = AuthService(StoreAuthStorage(store, passDir: dir.path));
   await tester.runAsync(() async {
     if (name != null) await store.setSetting(Keys.userName, name);

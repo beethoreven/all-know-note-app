@@ -27,8 +27,9 @@ import 'sync_engine.dart';
 ///   3. The tables are emptied outright (Store.deleteAllLocalData), not with the app's own deletion, which
 ///      leaves marks for the sync to carry to the cloud. Then the files.
 ///   4. [pendingKey] goes.
-///   Closed part-way, [finishIfCut] at the next start checks that step 2 holds, does the rest of the
-///   sign-out again and finishes the deletion, before the app (and with it the sync) runs at all.
+///   Closed part-way, or failed, [finishIfCut] at the next start (or 「重試」 meanwhile) signs out again as
+///   in step 2 and finishes the deletion, before the app (and with it the sync) runs at all. Until then the
+///   app shows nothing but a page saying so (gate.dart).
 class AccountWipe {
   AccountWipe(
       {required this.store,
@@ -36,7 +37,11 @@ class AccountWipe {
       required this.noBackupDir,
       this.sync,
       this.appVersion,
+      this.transferring,
       this.leftovers = const CacheLeftovers()});
+
+  /// Whether an export or import runs (ExportService.step): signing out doesn't start then.
+  final bool Function()? transferring;
 
   /// This app's version, to tell whether an update is required.
   final String Function()? appVersion;
@@ -58,7 +63,7 @@ class AccountWipe {
   static const pendingKey = Keys.clearing;
 
   /// Settings that are this phone's, not the account's, and stay: the look, the order of lists, whether
-  /// this phone shows reminders, what the server said about versions, announcements and fonts (a forced
+  /// this phone shows reminders, whether it uploads pictures only on Wi‑Fi, what the server said about versions, announcements and fonts (a forced
   /// update must not go away by signing out), and the phone's own counts of feedback and crashes. The
   /// rest goes; a setting added later goes too unless it is put here.
   static final keptSettings = <String>{
@@ -66,6 +71,7 @@ class AccountWipe {
     Keys.theme,
     Keys.sort,
     Keys.reminders,
+    SyncKeys.mediaWifiOnly,
     CheckKeys.lastOkDay,
     CheckKeys.lastAt,
     CheckKeys.failDay,
@@ -108,9 +114,12 @@ class AccountWipe {
   ///
   /// [wiping] is true from the start until everything is deleted: the app shows nothing else meanwhile,
   /// and nobody can sign in (AuthService.signIn asks [Keys.clearing]).
+  ///
+  /// ★ What else may be running is asked and [wiping] set in one step, with no await between: a second
+  ///   sign-out or an import (ExportService.begin asks [wiping]) can't slip in. The sync and the downloads
+  ///   are stopped at once too, before anything is waited for (SyncEngine.stoppedFor).
   Future<void> signOutAndWipe({LeftOnPhone? shown}) async {
-    if (wiping.value) throw const SignOutChanged('正在登出，請等它完成');
-    wiping.value = true;
+    _begin();
     try {
       await sync!.stoppedFor(() async {
         if (auth.state != AuthState.signedIn) {
@@ -119,7 +128,13 @@ class AccountWipe {
         if (await _updateRequired()) throw const SignOutChanged('要先更新全知筆記，手機上的資料沒有刪除');
         AppLog.info('account_wipe.start');
         await _signOut();
-        await _wipe();
+        try {
+          await _wipe();
+        } catch (e) {
+          // Tried again at once; failing again, the app shows only the page that offers to try again.
+          AppLog.warn('account_wipe.again', {'type': e.runtimeType.toString()});
+          await _wipe();
+        }
       }, shown: shown);
     } finally {
       wiping.value = false;
@@ -129,6 +144,13 @@ class AccountWipe {
   /// Signing out and deleting is under way.
   final ValueNotifier<bool> wiping = ValueNotifier(false);
 
+  /// Marks [wiping], unless something that can't be cut off runs. Synchronous on purpose.
+  void _begin() {
+    if (wiping.value) throw const SignOutChanged('正在登出，請等它完成');
+    if (transferring?.call() ?? false) throw const SignOutChanged('正在匯出或匯入，請等它完成再登出');
+    wiping.value = true;
+  }
+
   /// This version is below the minimum the server set (the app shows only the update page then).
   Future<bool> _updateRequired() async {
     final min = await store.getSetting(CheckKeys.forceMin);
@@ -136,26 +158,37 @@ class AccountWipe {
     return min != null && version != null && DailyCheckService.compareVersions(version, min) < 0;
   }
 
-  /// At start-up, before the app runs: finishes a wipe the app was closed during. true when there was one
-  /// and it is done.
+  /// At start-up before the app runs, and from the page the app shows while [Keys.clearing] is set
+  /// ([finishNow]): finishes a wipe that was cut off or failed. true when there was one and it is done.
   ///
-  /// ★ Only when it finds the phone signed out, with the sync off and bound to no account, as the first step
-  ///   left it (the same transaction set [pendingKey]). Signed in or syncing again means the wipe failed
-  ///   earlier and the app went on, and the user signed in again since: what is here now is theirs, and
-  ///   isn't deleted without asking. The mark goes then. Either way the sign-out is done again (Google, the
-  ///   pass file) before anything is deleted.
+  /// ★ The user confirmed the deletion, so it is finished whatever this finds, but always signed out first:
+  ///   the account, the pass and the sync's switches and account go in one transaction (the first step
+  ///   again), and nothing is deleted unless that holds afterwards; else it throws and the mark stays.
+  ///   Nothing written since can be lost: while the mark is set the app shows only the page that says the
+  ///   deletion isn't finished (gate.dart), and nobody can sign in.
   Future<bool> finishIfCut() async {
     if (await store.getSetting(pendingKey) == null) return false;
-    final left = [for (final k in _signedOutKeys) if (await store.getSetting(k) != null) k];
-    if (auth.user != null || left.isNotEmpty) {
-      AppLog.warn('account_wipe.signed_in_again', {'left': left.length, 'user': auth.user != null});
-      await store.setSetting(pendingKey, null);
-      return false;
-    }
     AppLog.info('account_wipe.resumed');
     await _signOut();
+    final left = [for (final k in _signedOutKeys) if (await store.getSetting(k) != null) k];
+    if (auth.user != null || left.isNotEmpty) {
+      AppLog.warn('account_wipe.not_signed_out', {'left': left.length, 'user': auth.user != null});
+      throw StateError('not signed out');
+    }
     await _wipe();
     return true;
+  }
+
+  /// 「重試」 on the page shown while the deletion isn't finished: [finishIfCut] with the sync stopped.
+  Future<void> finishNow() async {
+    _begin();
+    try {
+      await sync!.stoppedFor(() async {
+        await finishIfCut();
+      });
+    } finally {
+      wiping.value = false;
+    }
   }
 
   Future<void> _signOut() async {
@@ -181,9 +214,9 @@ class AccountWipe {
     try {
       await store.deleteAllLocalFiles();
     } on FileSystemException catch (e) {
-      // ★ Not left for the next start: by then someone may have signed in and written new notes, whose
-      //   files the next try would delete. What stays is no note's any more: the clean-up of files
-      //   nobody uses takes it (Store.cleanupMedia).
+      // ★ Not a reason to keep the app blocked (gate.dart) until it works: the notes are gone already, and
+      //   what stays is no note's any more, so the clean-up of files nobody uses takes it
+      //   (Store.cleanupMedia).
       AppLog.warn('account_wipe.files_left', {'type': e.runtimeType.toString()});
     }
     // No picker is open and nothing is being transferred: signing out waits for those (signOutFlow).

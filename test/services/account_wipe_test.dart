@@ -76,33 +76,24 @@ void main() {
     expect(p.auth.user, isNull);
   }
 
-  test('先登出、後刪除：本機全清，雲端一個檔案都沒有被刪或丟進垃圾桶；清除期間叫同步也不碰雲端', () async {
+  // What keeps a sync from the cloud while deleting (the engine held, Keys.clearing) is tested apart, with
+  // passes able to run signed out: account_wipe_hold_test.dart.
+  test('先登出、後刪除：本機全清，雲端一個檔案都沒有被刪或丟進垃圾桶', () async {
     await inCloud();
     final before = cloud.snapshot;
     expect(before.length, greaterThanOrEqualTo(4), reason: 'two notes, the profile, the picture');
     final wipe = wipeOf(a);
-    var during = -1;
     wipe.afterTables = () async {
-      // The notes are gone here: a pass now would take the cloud's picture for unused.
       expect(await a.notes(), isEmpty);
       expect(await a.store.getSetting(SyncKeys.notes), isNull, reason: 'signed out and sync off before deleting');
       expect(a.auth.user, isNull);
-      final calls = cloud.calls;
-      await a.sync.syncNow();
-      await a.sync.syncNow(interactive: true);
-      await a.sync.maybeSync();
-      during = cloud.calls - calls;
     };
     await wipe.signOutAndWipe();
-    expect(during, 0);
     await expectEmpty(a);
-    final calls = cloud.calls;
-    await a.sync.syncNow(interactive: true);
-    expect(cloud.calls, calls, reason: 'nothing syncs afterwards either');
     expect(cloud.snapshot, before);
   });
 
-  test('先後順序：先登出（帳號、同步開關）才刪第一筆；清除途中真的叫同步、下載，雲端都沒被碰', () async {
+  test('先後順序：先登出（帳號、同步開關）才刪第一筆', () async {
     await inCloud();
     final before = cloud.snapshot;
     final events = <String>[];
@@ -114,16 +105,6 @@ void main() {
     });
     addTearDown(watching.cancel);
     final wipe = wipeOf(a);
-    wipe.afterTables = () async {
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      final calls = cloud.calls;
-      // What starts a pass: returning to the app, the retry, Wi‑Fi (all of them call syncNow), a tap on
-      // 「現在同步」, and a picture being looked at.
-      await a.sync.syncNow();
-      await a.sync.syncNow(interactive: true);
-      await a.sync.resolve(image);
-      expect(cloud.calls, calls);
-    };
     await wipe.signOutAndWipe();
     expect(events, ['signed out', 'first deletion']);
     expect(a.files.where((f) => f.contains(image.id)), isEmpty);
@@ -233,24 +214,110 @@ void main() {
     expect(cloud.snapshot, before);
   });
 
-  test('開 App 時有「正在清除」卻已經又登入（清除失敗後使用者重新登入）：不刪、不登出，拿掉記號', () async {
+  test('開 App 時有「正在清除」卻還是登入、同步還開著綁著：先登出（同一個交易拿掉帳號、通行證、同步開關與綁定），再刪完，記號不丟', () async {
     await inCloud();
+    final before = cloud.snapshot;
     await a.store.setSetting(AccountWipe.pendingKey, '1');
-    expect(await AccountWipe(store: a.store, auth: a.auth, noBackupDir: noBackup.path).finishIfCut(), isFalse);
-    expect(a.auth.user, isNotNull);
-    expect(await a.titles(), ['有圖', '第一則']);
-    expect(await a.store.getSetting(SyncKeys.notes), '1');
+    final events = <String>[];
+    a.auth.addListener(() {
+      if (a.auth.user == null && !events.contains('signed out')) events.add('signed out');
+    });
+    final watching = a.store.watchNotes(const NoteFilter()).listen((notes) {
+      if (notes.isEmpty && !events.contains('first deletion')) events.add('first deletion');
+    });
+    addTearDown(watching.cancel);
+    final wipe = AccountWipe(store: a.store, auth: a.auth, noBackupDir: noBackup.path)
+      ..afterTables = () async {
+        expect(await a.store.getSetting(SyncKeys.notes), isNull);
+        expect(await a.store.getSetting(SyncKeys.account), isNull);
+        expect(await a.store.getSetting(AccountWipe.pendingKey), '1', reason: 'the mark stays until it is done');
+      };
+    expect(await wipe.finishIfCut(), isTrue);
+    expect(events, ['signed out', 'first deletion']);
+    await expectEmpty(a);
     expect(await a.store.getSetting(AccountWipe.pendingKey), isNull);
+    expect(cloud.snapshot, before);
   });
 
-  test('開 App 時有「正在清除」、已登出但同步還綁著帳號：一樣不刪', () async {
+  test('開 App 時有「正在清除」、已登出但同步還綁著帳號：一樣先拿掉綁定再刪完', () async {
     await inCloud();
     await a.auth.signOut();
     await a.store.setSetting(AccountWipe.pendingKey, '1');
     final auth = AuthService(MemoryStorage());
     await auth.init();
-    expect(await AccountWipe(store: a.store, auth: auth, noBackupDir: noBackup.path).finishIfCut(), isFalse);
-    expect(await a.titles(), ['有圖', '第一則']);
+    expect(await AccountWipe(store: a.store, auth: auth, noBackupDir: noBackup.path).finishIfCut(), isTrue);
+    await expectEmpty(a);
+  });
+
+  test('「只在 Wi‑Fi 上傳圖片與影片」是這支手機的網路設定：刪完還在', () async {
+    await inCloud();
+    await a.store.setSetting(SyncKeys.mediaWifiOnly, '1');
+    await wipeOf(a).signOutAndWipe();
+    expect(await a.store.getSetting(SyncKeys.mediaWifiOnly), '1');
+  });
+
+  test('一開始登出就全部停住：等正在跑的那一輪時，排在它後面的同步、重試都不會再開始', () async {
+    await inCloud();
+    await a.write('之後寫的');
+    final gate = Completer<void>(), started = Completer<void>();
+    cloud.beforeList = () {
+      if (!started.isCompleted) started.complete();
+      return gate.future;
+    };
+    final pass = a.sync.syncNow();
+    await started.future;
+    cloud.beforeList = null;
+    // Asked for while that pass runs: it would run right after it.
+    await a.sync.syncNow();
+    final wiping = wipeOf(a).signOutAndWipe();
+    // Asked for while the sign-out waits for the pass (returning to the app, the retry, Wi‑Fi).
+    await a.sync.syncNow();
+    final listings = cloud.listings;
+    gate.complete();
+    await pass;
+    await wiping;
+    expect(cloud.listings, listings, reason: 'no pass after the one under way');
+    await expectEmpty(a);
+  });
+
+  test('握住同步的那一刻沒有空檔：前一輪剛結束、緊接著來的同步要等清除做完', () async {
+    await inCloud();
+    await a.write('之後寫的');
+    final gate = Completer<void>(), started = Completer<void>();
+    cloud.beforeList = () {
+      if (!started.isCompleted) started.complete();
+      return gate.future;
+    };
+    final pass = a.sync.syncNow();
+    await started.future;
+    cloud.beforeList = null;
+    // As the running pass lets go of the engine, a pass is asked for right behind it (one microtask
+    // later): it must not slip in before the sign-out has taken the engine.
+    var asked = false, callsThen = -1;
+    void askRightAfter() {
+      if (asked || a.sync.busy) return;
+      asked = true;
+      callsThen = cloud.calls;
+      scheduleMicrotask(() => unawaited(a.sync.syncNow()));
+    }
+
+    a.sync.addListener(askRightAfter);
+    var during = -1;
+    final wipe = wipeOf(a)
+      ..afterTables = () async {
+        final calls = cloud.calls;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        during = cloud.calls - calls;
+      };
+    final wiping = wipe.signOutAndWipe();
+    gate.complete();
+    await pass;
+    await wiping;
+    a.sync.removeListener(askRightAfter);
+    expect(asked, isTrue);
+    expect(during, 0, reason: 'no pass ran while the tables were empty');
+    expect(cloud.calls, callsThen, reason: 'the pass asked for right behind the other never ran');
+    await expectEmpty(a);
   });
 
   test('沒有「正在清除」：開 App 什麼都不做', () async {

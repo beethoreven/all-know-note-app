@@ -138,15 +138,16 @@ final syncEngineProvider = Provider<SyncEngine>((ref) {
 });
 
 /// Signing out with the sign-in valid: out first, then this phone's data deleted (account_wipe.dart).
-final accountWipeProvider = Provider<AccountWipe>((ref) => AccountWipe(
+final Provider<AccountWipe> accountWipeProvider = Provider<AccountWipe>((ref) => AccountWipe(
       store: ref.watch(storeProvider),
       auth: ref.watch(authServiceProvider),
       sync: ref.watch(syncEngineProvider),
       noBackupDir: ref.watch(diagnosticsProvider).noBackupDir,
       appVersion: () => ref.read(appVersionProvider),
+      transferring: () => ref.read(exportServiceProvider).step.value != null,
     ));
 
-final exportServiceProvider = Provider<ExportService>((ref) {
+final Provider<ExportService> exportServiceProvider = Provider<ExportService>((ref) {
   final auth = ref.watch(authServiceProvider);
   return ExportService(
     store: ref.watch(storeProvider),
@@ -155,6 +156,7 @@ final exportServiceProvider = Provider<ExportService>((ref) {
     cloud: ({required interactive}) => GoogleDriveStore(auth, interactive: interactive),
     awake: ref.watch(screenAwakeProvider),
     notice: ref.watch(workNoticeProvider),
+    signingOut: () => ref.read(accountWipeProvider).wiping.value,
   );
 });
 

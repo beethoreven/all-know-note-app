@@ -83,7 +83,11 @@ class ExportService {
       required this.cloud,
       this.awake,
       this.notice,
+      this.signingOut,
       this.retryPause = const Duration(seconds: 5)});
+
+  /// Whether signing out is deleting this phone's data (AccountWipe.wiping): nothing starts then.
+  final bool Function()? signingOut;
 
   /// How many files come down at the same time. Most are a few MB at the most: one after another, most of the
   /// time goes to waiting for Drive's answers.
@@ -118,8 +122,11 @@ class ExportService {
   final ValueNotifier<String?> step = ValueNotifier(null);
 
   /// Starts an export or import (app-wide, one at a time). false when one is already running.
+  ///
+  /// ★ Asked and marked in one step, with no await between: a sign-out asks [step] the same way
+  ///   (AccountWipe.signOutAndWipe), so the two can't both start.
   bool begin(String label) {
-    if (step.value != null) return false;
+    if (step.value != null || (signingOut?.call() ?? false)) return false;
     step.value = label;
     unawaited(awake?.hold('transfer', true));
     notice?.say('transfer', label);
