@@ -98,6 +98,13 @@ class DailyCheckService extends ChangeNotifier {
   bool _running = false;
   Future<void>? _maybeRunning;
 
+  /// While blocked by a forced update, the checks the app starts by itself are at least this far apart
+  /// (「前往更新」 goes to the browser and back, each return would be one) ...
+  static const forcedCheckGap = Duration(hours: 2);
+
+  /// ... and leave the day's last checks to 「重新檢查」: the server allows 10 a day, that button included.
+  static const checksKeptForButton = 2;
+
   static int compareVersions(String a, String b) {
     List<int> parts(String v) => v.split('.').map((x) => int.tryParse(x) ?? 0).toList();
     final x = parts(a), y = parts(b);
@@ -142,9 +149,17 @@ class DailyCheckService extends ChangeNotifier {
     // With an expired pass the check would only fail and burn retries; it resumes after signing in.
     if (!api.configured || auth.state != AuthState.signedIn) return;
     final today = '${TimeRules.today()}';
-    // While blocked by a forced update, check on every launch: the minimum may have been lowered.
-    final forced = await forceUpdate() != null;
-    if (!forced && await store.getSetting(CheckKeys.lastOkDay) == today) return;
+    // While blocked by a forced update, check on opening the app and on returning to it (the minimum may
+    // have been lowered), spaced out and not down to the day's last checks.
+    if (await forceUpdate() != null) {
+      final at = int.tryParse(await store.getSetting(CheckKeys.lastAt) ?? '');
+      // Either way round: a clock set back since must not hold the checks off for that long.
+      if (at != null && (DateTime.now().millisecondsSinceEpoch - at).abs() < forcedCheckGap.inMilliseconds) return;
+      final left = await checksLeftToday();
+      if (left != null && left <= checksKeptForButton) return;
+    } else if (await store.getSetting(CheckKeys.lastOkDay) == today) {
+      return;
+    }
     if (await store.getSetting(CheckKeys.failDay) == today) {
       final count = int.tryParse(await store.getSetting(CheckKeys.failCount) ?? '') ?? 0;
       final at = int.tryParse(await store.getSetting(CheckKeys.failAt) ?? '') ?? 0;
@@ -178,6 +193,7 @@ class DailyCheckService extends ChangeNotifier {
     if (_running) return ('正在檢查中', _Outcome.busy);
     _running = true;
     final today = '${TimeRules.today()}';
+    final asking = auth.user?.sub;
     try {
       final current = await fontCatalog();
       final res = await api.check(appVersion: appVersion(), fontsVersion: current.version);
@@ -204,10 +220,29 @@ class DailyCheckService extends ChangeNotifier {
       await store.setSetting(CheckKeys.lastAt, '${DateTime.now().millisecondsSinceEpoch}');
       final left = res['checks_left'];
       await _noteLeft(today, left is int ? left : null);
+      // The server's clock, so the trash's 30 days don't hang on this phone's (Store.emptyOldTrash).
+      // Not sent (an older server): the last reading stands.
+      // Its own failure (the file) doesn't make the check one.
+      final serverTime = res['server_time'];
+      final server = serverTime is String ? DateTime.tryParse(serverTime) : null;
+      if (server != null) {
+        try {
+          await store.noteServerTime(server);
+        } catch (e) {
+          AppLog.warn('check.server_time_not_kept', {'type': e.runtimeType.toString()});
+        }
+      }
       // A fresh pass when the old one is over 30 days old.
       final renewed = res['session_token'];
       final renewedExp = res['session_expires_at'];
-      if (renewed is String && renewedExp is int) await auth.renewBackendToken(renewed, renewedExp);
+      if (renewed is String && renewedExp is int) {
+        // Not keeping it is no failure of the check: the old pass still works for weeks.
+        try {
+          await auth.renewBackendToken(renewed, renewedExp, forSub: asking);
+        } catch (e) {
+          AppLog.warn('check.pass_not_kept', {'type': e.runtimeType.toString()});
+        }
+      }
       AppLog.info('check.ok', {'fonts_updated': fontsUpdated, 'force': res['force_update'] == true});
       notifyListeners();
       final outcome = latestKnown ? _Outcome.ok : _Outcome.latestUnknown;

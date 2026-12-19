@@ -16,6 +16,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_sign_in_platform_interface/google_sign_in_platform_interface.dart';
 import 'package:path/path.dart' as p;
@@ -112,8 +113,13 @@ void main() {
 
     setUp(() => UrlLauncherPlatform.instance = launcher = FakeLauncher());
 
-    Future<void> blocked(WidgetTester tester, String url, {String reason = '', Size? size}) async {
-      await pumpApp(tester, overrides: [appVersionProvider.overrideWithValue('1.0.0')], size: size ?? const Size(1080, 2400), settings: {
+    Future<void> blocked(WidgetTester tester, String url,
+        {String reason = '', Size? size, bool signedIn = false, List<Override> overrides = const []}) async {
+      await pumpApp(tester,
+          signedIn: signedIn,
+          overrides: [appVersionProvider.overrideWithValue('1.0.0'), ...overrides],
+          size: size ?? const Size(1080, 2400),
+          settings: {
         CheckKeys.forceMin: '9.0.0',
         CheckKeys.forceUrl: url,
         CheckKeys.forceReason: reason,
@@ -160,6 +166,41 @@ void main() {
       await settle(tester);
     });
 
+    appTest('not signed in (or the sign-in expired): the page has a sign-in button, as checking again needs one',
+        (tester) async {
+      await blocked(tester, release);
+      expect(find.text('登入 Google 帳號'), findsOneWidget);
+    });
+
+    appTest('signed in: no sign-in button', (tester) async {
+      await blocked(tester, release, signedIn: true);
+      expect(find.text('登入 Google 帳號'), findsNothing);
+    });
+
+    appTest('opening the app on this page checks by itself, and so does returning to it', (tester) async {
+      late _CountingCheck check;
+      await blocked(tester, release, overrides: [
+        dailyCheckProvider.overrideWith((ref) => check = _CountingCheck(
+            store: ref.watch(storeProvider),
+            auth: ref.watch(authServiceProvider),
+            api: ref.watch(apiClientProvider),
+            appVersion: () => '1.0.0')),
+      ]);
+      expect(check.runs, 1, reason: 'the minimum may have been lowered since: without this only 重新檢查 would find out');
+      for (final state in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      await settle(tester);
+      expect(check.runs, 2, reason: 'how often it really asks the server is up to DailyCheckService.maybeRun');
+    });
+
     appTest('no link set: the website', (tester) async {
       await blocked(tester, '');
       await tester.tap(find.text(UpdateLinks.website));
@@ -174,7 +215,13 @@ void main() {
       await blocked(tester, release,
           reason: '這是一段比較長的更新原因，用來確認小螢幕放大字級時版面不會超出畫面。', size: const Size(960, 1920));
       expect(tester.takeException(), isNull);
-      for (final f in [find.text('前往更新'), find.byTooltip('複製更新網址'), find.text('重新檢查'), find.text('匯出筆記')]) {
+      for (final f in [
+        find.text('前往更新'),
+        find.byTooltip('複製更新網址'),
+        find.text('重新檢查'),
+        find.text('登入 Google 帳號'),
+        find.text('匯出筆記'),
+      ]) {
         await tester.scrollUntilVisible(f, 50, scrollable: find.byType(Scrollable).first);
         expect(f.hitTestable(), findsOneWidget);
       }
@@ -458,4 +505,14 @@ void main() {
     });
   }
 
+}
+
+/// Counts the checks the app starts by itself (opening, returning); asks no server.
+class _CountingCheck extends DailyCheckService {
+  _CountingCheck({required super.store, required super.auth, required super.api, required super.appVersion});
+
+  var runs = 0;
+
+  @override
+  Future<void> maybeRun() async => runs++;
 }

@@ -75,7 +75,7 @@ Future<Store> pumpApp(
   tester.view.devicePixelRatio = 3;
   addTearDown(tester.view.reset);
   final store = Store(AppDb(NativeDatabase.memory()), filesDir: Directory('${dir.path}/files'), cacheDir: Directory('${dir.path}/cache'));
-  final auth = AuthService(StoreAuthStorage(store));
+  final auth = AuthService(StoreAuthStorage(store, passDir: dir.path));
   await tester.runAsync(() async {
     if (name != null) await store.setSetting(Keys.userName, name);
     for (final e in settings.entries) {

@@ -8,6 +8,7 @@ import 'package:all_know_note/services/api_client.dart';
 import 'package:all_know_note/services/auth_service.dart';
 import 'package:all_know_note/services/daily_check.dart';
 import 'package:all_know_note/services/font_licenses.dart';
+import 'package:all_know_note/domain/note.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -47,6 +48,9 @@ void main() {
   /// What maybeRun waits before asking again.
   var wait = Duration.zero;
 
+  /// The server's clock in its answers (null: not sent, as by an older server).
+  DateTime? serverTime;
+
   setUp(() {
     images = Directory.systemTemp.createTempSync('akn_check_');
     store = Store(AppDb(NativeDatabase.memory()), filesDir: images);
@@ -58,9 +62,11 @@ void main() {
     asked = 0;
     lost = 0;
     wait = Duration.zero;
+    serverTime = null;
   });
 
   tearDown(() async {
+    TimeRules.now = DateTime.now;
     await store.db.close();
     images.deleteSync(recursive: true);
   });
@@ -101,6 +107,8 @@ void main() {
               'announcement': '',
               'checks_left': left,
               'fonts': fontsAnswer,
+              // As the backend writes it (Python's isoformat).
+              if (serverTime != null) 'server_time': serverTime!.toUtc().toIso8601String().replaceFirst('Z', '+00:00'),
             })),
             200);
       }),
@@ -265,5 +273,100 @@ void main() {
     }
     expect(UpdateLinks.target(' https://github.com/beethoreven/all-know-note-app/releases/latest '),
         'https://github.com/beethoreven/all-know-note-app/releases/latest');
+  });
+
+  test('while blocked by a forced update, checks on opening or returning are spaced out and leave some for the button',
+      () async {
+    final check = await service();
+    left = 10;
+    minAnswer = '9.0.0';
+    await check.maybeRun();
+    expect(await check.forceUpdate(), isNotNull);
+    expect(asked, 1);
+    // Back from 「前往更新」 a minute later, and again: no check each time.
+    await check.maybeRun();
+    await check.maybeRun();
+    expect(asked, 1);
+
+    // Hours later: checked again (the minimum may have been lowered meanwhile).
+    Future<void> hoursLater() =>
+        store.setSetting(CheckKeys.lastAt, '${DateTime.now().subtract(const Duration(hours: 3)).millisecondsSinceEpoch}');
+    await hoursLater();
+    await check.maybeRun();
+    expect(asked, 2);
+
+    // Only a couple of the day's checks left: those are for 「重新檢查」.
+    await store.setSetting(CheckKeys.checksLeft, '2');
+    await store.setSetting(CheckKeys.checksLeftDay, '${TimeRules.today()}');
+    await hoursLater();
+    await check.maybeRun();
+    expect(asked, 2);
+    await check.run();
+    expect(asked, 3);
+  });
+
+  group('the trash empties by the server\'s clock, not only this phone\'s', () {
+    final real = DateTime.utc(2026, 12, 1, 4);
+
+    Future<String> trashedOnAnotherPhone() async {
+      TimeRules.now = () => real;
+      final n = await store.save(NoteInput(notebookId: await store.defaultNotebook(), title: '剛丟的', body: NoteBody.empty));
+      await store.trashNotes([n.id]);
+      await store.setSetting('sync_notes', '1');
+      return n.id;
+    }
+
+    test('a phone whose clock is a month fast keeps what another phone just put in the trash', () async {
+      final id = await trashedOnAnotherPhone();
+      final check = await service();
+      left = 10;
+      TimeRules.now = () => real.add(const Duration(days: 31));
+      serverTime = real;
+      await check.run();
+      await store.emptyOldTrash();
+      expect(await store.byId(id), isNotNull, reason: 'it has really been in the trash for a moment, not a month');
+
+      // A real month later the server says so too.
+      TimeRules.now = () => real.add(const Duration(days: 61, minutes: 1));
+      serverTime = real.add(const Duration(days: 30, minutes: 1));
+      await check.run();
+      await store.emptyOldTrash();
+      expect(await store.byId(id), isNull);
+    });
+
+    test('the clock set forward since the last check: only what the server last vouched for goes', () async {
+      final id = await trashedOnAnotherPhone();
+      final check = await service();
+      left = 10;
+      serverTime = real;
+      await check.run();
+      // The app starts after the clock was moved a month on; the start's clean-up comes before that day's check.
+      TimeRules.now = () => real.add(const Duration(days: 31));
+      await store.emptyOldTrash();
+      expect(await store.byId(id), isNotNull);
+    });
+
+    test('a server whose clock runs ahead empties nothing early: it can only hold the emptying back', () async {
+      final id = await trashedOnAnotherPhone();
+      final check = await service();
+      left = 10;
+      serverTime = real.add(const Duration(days: 31));
+      await check.run();
+      await store.emptyOldTrash();
+      expect(await store.byId(id), isNotNull);
+    });
+
+    test('an answer without the server\'s time keeps the last one known', () async {
+      final id = await trashedOnAnotherPhone();
+      final check = await service();
+      left = 10;
+      TimeRules.now = () => real.add(const Duration(days: 31));
+      serverTime = real;
+      await check.run();
+      serverTime = null;
+      await check.run();
+      await store.emptyOldTrash();
+      expect(await store.byId(id), isNotNull);
+    });
   });
 }
