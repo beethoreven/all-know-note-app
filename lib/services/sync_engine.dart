@@ -161,6 +161,10 @@ class SyncEngine extends ChangeNotifier {
   int _cloudMovedRuns = 0;
   static const _cloudMovedMost = 3;
 
+  /// The Drive folders' ids as last looked up, by path: not asked again on every pass that uploads. Gone
+  /// when the folder turns out to be in the trash or deleted, and with another account.
+  final Map<String, String> _folders = {};
+
   /// The profile file as last read or written (its id and version) with what this phone had then: the
   /// same again needs no download (_SyncNotes._syncProfile).
   String? _profileKnown;
@@ -291,6 +295,8 @@ class SyncEngine extends ChangeNotifier {
     // Another account's Drive: everything goes up like new, unless this phone synced with it before.
     if (previous != null) await store.setAsideCloudVersions(previous);
     final kept = await store.keptCloudVersions(user.sub);
+    _folders.clear();
+    _profileKnown = null;
     // ★ All or nothing: stopped half-way with the account still the old one, the next try would keep
     //   these versions as the old account's, and that cloud's older texts would later win over newer ones.
     await store.db.transaction(() async {

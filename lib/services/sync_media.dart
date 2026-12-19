@@ -165,11 +165,21 @@ extension SyncMedia on SyncEngine {
       if (free) await _freeLocal(f, there.md5);
       return false;
     }
-    final folder = await cloud.folder(SyncEngine.folderOf(f.kind));
-    final uploaded = await cloud.upload(folder, f.name, file, f.mime);
+    final path = SyncEngine.folderOf(f.kind);
+    final key = path.join('/');
+    final folder = _folders[key] ??= await cloud.folder(path);
+    final CloudFile uploaded;
+    try {
+      uploaded = await cloud.upload(folder, f.name, file, f.mime);
+    } on CloudError catch (e) {
+      // Deleted for good since it was looked up: looked up (and made) again next time.
+      if (e.kind == 'not_found') _folders.remove(key);
+      rethrow;
+    }
     if (uploaded.trashed) {
       // The folder went to the trash while this pass was running, and everything put into it with it.
       // The pass ends here; the next one looks for the folder again and makes a new one.
+      _folders.remove(key);
       throw const CloudError('folder_trashed', _folderTrashed);
     }
     if (uploaded.md5 != null && uploaded.md5 != md5Local) {

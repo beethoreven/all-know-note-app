@@ -689,6 +689,25 @@ void main() {
       expect(await a.content(image), 'content of ${image.name}');
     });
 
+    test('the folders are looked up once, not on every pass that uploads; again once one is in the trash', () async {
+      await a.put(image);
+      await a.write('一', bodyOf([embed(image)]));
+      await a.sync.setNotesOn(true, media: true);
+      final first = cloud.folderLookups;
+      final second = MediaFile(uid(20), MediaKind.image, 'jpg', bytes: 5);
+      final third = MediaFile(uid(21), MediaKind.image, 'jpg', bytes: 5);
+      await a.put(second);
+      await a.write('二', bodyOf([embed(second)]));
+      await a.sync.syncNow();
+      expect(cloud.folderLookups, first, reason: 'the same folder');
+      cloud.trashedFolders.add('folder:全知筆記/圖片');
+      await a.put(third);
+      await a.write('三', bodyOf([embed(third)]));
+      await a.sync.syncNow();
+      await a.sync.syncNow();
+      expect(cloud.folders, contains('folder:全知筆記/圖片 (new)'));
+    });
+
     test('due, but the cloud lost it: it is the last copy, and goes up again', () async {
       await a.put(image);
       await a.write('圖', bodyOf([embed(image)]));

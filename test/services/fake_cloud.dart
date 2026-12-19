@@ -89,9 +89,13 @@ class FakeCloud implements CloudStore {
   /// How many times looking for a folder fails first, as without a network.
   int foldersFail = 0;
 
+  /// How many times a folder was looked up.
+  int folderLookups = 0;
+
   @override
   Future<String> folder(List<String> path) async {
     _check();
+    folderLookups++;
     if (foldersFail > 0) {
       foldersFail--;
       throw const CloudError('network', '無法連上 Google 雲端硬碟，請確認網路後再試');
