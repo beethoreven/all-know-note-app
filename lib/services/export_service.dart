@@ -100,6 +100,8 @@ class ExportService {
       this.notice,
       this.signingOut,
       this.freeBytes,
+      this.dataJsonMost = dataJsonLimit,
+      this.entriesMost = entriesLimit,
       this.retryPause = const Duration(seconds: 5)});
 
   /// Whether signing out is deleting this phone's data (AccountWipe.wiping): nothing starts then.
@@ -108,6 +110,10 @@ class ExportService {
   /// The phone's free room in bytes, null when it can't be told: an import takes out no more than that
   /// allows ([keepFree]).
   final Future<int?> Function()? freeBytes;
+
+  /// The limits of what an import takes out of a file: [dataJsonLimit] and [entriesLimit]; tests set
+  /// smaller ones.
+  final int dataJsonMost, entriesMost;
 
   /// How many files come down at the same time. Most are a few MB at the most: one after another, most of the
   /// time goes to waiting for Drive's answers.
@@ -501,16 +507,27 @@ class ExportService {
     }
     final input = InputFileStream(zipFile.path);
     try {
-      for (final entry in ZipDecoder().decodeStream(input)) {
-        if (!entry.isFile) continue;
+      // Only the list of entries: nothing is taken out yet.
+      final archive = ZipDecoder().decodeStream(input);
+      // ★ Entries counted before anything is taken out, empty ones and folders too: each costs a file and
+      //   time, whatever its size.
+      if (archive.length > entriesMost) throw _incomplete;
+      final json = archive.findFile('data.json');
+      if (json != null && json.isFile) {
+        final out = capped(OutputMemoryStream(), dataJsonMost, _tooBig);
+        json.writeContent(out);
+        unpacked += out.written;
+        final decoded = jsonDecode(utf8.decode(out.output.getBytes()));
+        if (decoded is Map) data = decoded.cast<String, Object?>();
+      }
+      if (data == null) throw _notOurs;
+      // An export holds data.json and the files its notes use, and a package made on a computer may add
+      // a few folders: more than that is no export.
+      if (archive.length > 1 + _used(data) + entriesSpare) throw _incomplete;
+      for (final entry in archive) {
+        if (!entry.isFile || entry.name == 'data.json') continue;
         final parts = entry.name.split('/');
-        if (entry.name == 'data.json') {
-          final out = capped(OutputMemoryStream(), dataJsonMost, _incomplete);
-          entry.writeContent(out);
-          unpacked += out.written;
-          final json = jsonDecode(utf8.decode(out.output.getBytes()));
-          if (json is Map) data = json.cast<String, Object?>();
-        } else if (parts.length == 2 && folders.contains(parts[0]) && _plainName.hasMatch(parts[1])) {
+        if (parts.length == 2 && folders.contains(parts[0]) && _plainName.hasMatch(parts[1])) {
           final target = File(p.join(files.path, parts[0], parts[1]));
           await target.parent.create(recursive: true);
           // Straight to a file: a video is tens of megabytes.
@@ -531,7 +548,6 @@ class ExportService {
       await input.close();
     }
     if (parsed != null) await zipFile.delete();
-    if (data == null) throw _notOurs;
     final version = data['format_version'];
     if (version is! int || data['notes'] is! List || data['notebooks'] is! List) throw _notOurs;
     if (version > formatVersion) throw _newer;
@@ -541,10 +557,33 @@ class ExportService {
   static final _plainName = RegExp(r'^[A-Za-z0-9_-]{1,64}\.[a-z0-9]{1,5}$');
 
   static const _incomplete = ExportProblem('檔案內容不完整，無法匯入');
+  static const _tooBig = ExportProblem('檔案太大，無法匯入');
   static const _noRoomToUnpack = ExportProblem('手機的空間不足，請先騰出空間再試');
 
   /// The most data.json may hold once taken out of the zip: far more than any real export's.
-  static const dataJsonMost = 64 * 1024 * 1024;
+  static const dataJsonLimit = 64 * 1024 * 1024;
+
+  /// The most entries a file to import may have, whatever its data.json says.
+  static const entriesLimit = 100000;
+
+  /// Entries a file may have beyond data.json and the files its notes use ([_used]): folders, a note
+  /// added by hand.
+  static const entriesSpare = 100;
+
+  /// How many pictures, GIFs and videos the notes of [data] use, each counted once.
+  static int _used(Map<String, Object?> data) {
+    final ids = <String>{};
+    for (final n in (data['notes'] is List ? data['notes']! as List : const []).whereType<Map>()) {
+      if (n['body'] case final String body) {
+        try {
+          ids.addAll([for (final f in NoteBody.media(body)) f.id]);
+        } catch (_) {
+          // A body that can't be read brings no file in either (apply).
+        }
+      }
+    }
+    return ids.length;
+  }
 
   /// What an import leaves free on the phone at the least, for the notes' database and everything else.
   static const keepFree = 100 * 1024 * 1024;

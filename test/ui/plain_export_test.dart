@@ -57,6 +57,10 @@ void main() {
   }
 
   Finder blank() => find.byKey(ImportExportPage.blankKey);
+
+  /// The unencrypted export's button (FilledButton.icon is a subtype, which byType doesn't match).
+  Finder plainButton() =>
+      find.ancestor(of: find.text('不加密匯出'), matching: find.byWidgetPredicate((w) => w is FilledButton));
   final card = find.text('不加密匯出');
 
   /// Taps the empty space [n] times, each [apart] by the clock after the tap before it.
@@ -99,12 +103,13 @@ void main() {
       await tapBlank(tester, 18);
       expect(card, findsNothing, reason: 'the 20 counted back reach the stray tap, 11.3 seconds before');
       await tapBlank(tester, 1);
-      expect(find.widgetWithText(FilledButton, '不加密匯出'), findsOneWidget);
+      expect(plainButton(), findsOneWidget);
 
-      final button = tester.widget<FilledButton>(find.widgetWithText(FilledButton, '不加密匯出'));
+      final button = tester.widget<FilledButton>(plainButton());
       expect(button.style!.backgroundColor!.resolve({}), plainExportColor);
       expect(button.style!.foregroundColor!.resolve({}), Colors.white);
       expect(button.onPressed, isNotNull);
+      expect(find.descendant(of: plainButton(), matching: find.byIcon(Icons.lock_open_rounded)), findsOneWidget);
 
       await leaveAndReturn(tester);
       expect(card, findsNothing);
@@ -120,7 +125,7 @@ void main() {
       expect(tester.getSize(blank()).height, greaterThanOrEqualTo(160));
       await tapBlank(tester, 20);
       await tester.pump();
-      expect(find.widgetWithText(FilledButton, '不加密匯出'), findsOneWidget);
+      expect(plainButton(), findsOneWidget);
     });
   });
 
@@ -128,7 +133,7 @@ void main() {
     Future<void> start(WidgetTester tester) async {
       await openMenu(tester, '匯入/匯出');
       await tapBlank(tester, 20);
-      await tap(tester, find.widgetWithText(FilledButton, '不加密匯出'));
+      await tap(tester, plainButton());
       await tap(tester, find.text('全部筆記').last);
       expect(find.textContaining('任何人都能打開、拿去用。要用這種方式匯出，請三思。'), findsWidgets);
       await tester.tap(find.widgetWithText(FilledButton, '我了解，仍要匯出'));

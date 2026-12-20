@@ -478,10 +478,11 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
                     Text('把全部筆記，或其中一本記事本（含圖片、GIF 與影片），存成一個不加密的檔案，存到你選的位置。$_plainWarning',
                         style: t.bodyMedium),
                     const SizedBox(height: 8),
-                    FilledButton(
+                    FilledButton.icon(
                       style: FilledButton.styleFrom(backgroundColor: plainExportColor, foregroundColor: Colors.white),
                       onPressed: busy ? null : _choosePlain,
-                      child: const Text('不加密匯出'),
+                      icon: const Icon(Icons.lock_open_rounded),
+                      label: const Text('不加密匯出'),
                     ),
                   ]),
                 ),

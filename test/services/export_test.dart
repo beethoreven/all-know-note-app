@@ -586,6 +586,7 @@ void main() {
       return zip..writeAsBytesSync(bytes);
     }
 
+    // Stopped by the zip package's own check of the size an entry states; the app's count is tested below.
     test('a data.json larger than it says is refused, not cut short', () async {
       final data = dataWith([note(5, '說謊的', body: textBody('很長' * 500))]);
       final pkg = lying(zipOf(b, 'p.zip', data), 40);
@@ -594,10 +595,53 @@ void main() {
 
     test('a data.json larger than 64 MB is refused', () async {
       final big = File('${b.dir.path}/big.zip');
-      final json = Uint8List(ExportService.dataJsonMost + 1)..fillRange(0, ExportService.dataJsonMost + 1, 0x20);
+      final json = Uint8List(ExportService.dataJsonLimit + 1)..fillRange(0, ExportService.dataJsonLimit + 1, 0x20);
       big.writeAsBytesSync(ZipEncoder().encode(Archive()..addFile(ArchiveFile('data.json', json.length, json))));
       expect(big.lengthSync(), lessThan(1024 * 1024), reason: 'small to carry, big once taken out');
-      await expectLater(service(b).open(big, tmp(b), allowPlain: true), says('檔案內容不完整，無法匯入'));
+      await expectLater(service(b).open(big, tmp(b), allowPlain: true), says('檔案太大，無法匯入'));
+    });
+
+    test('the app\'s own count stops what states its size truthfully', () async {
+      ExportService limited({int dataJsonMost = ExportService.dataJsonLimit, int? free}) => ExportService(
+          store: b.store,
+          sync: b.sync,
+          appVersion: () => '0.1.0',
+          cloud: ({required interactive}) => cloud,
+          dataJsonMost: dataJsonMost,
+          freeBytes: () async => free);
+      final data = dataWith([note(5, '誠實的', body: bodyOf([picture(1), '很長' * 300]))]);
+      final pkg = zipOf(b, 'p.zip', data, {'images/${uid(1)}.jpg': List.filled(5000, 1)});
+      final json = utf8.encode(jsonEncode(data)).length;
+      expect((await limited(dataJsonMost: json).open(pkg, tmp(b, 'a'), allowPlain: true)).data['notes'], hasLength(1));
+      await expectLater(limited(dataJsonMost: json - 1).open(pkg, tmp(b, 'b'), allowPlain: true), says('檔案太大，無法匯入'));
+      // The picture's 5000 bytes, one short of room for them.
+      final room = ExportService.keepFree + json + 5000;
+      expect((await limited(free: room).open(pkg, tmp(b, 'c'), allowPlain: true)).data['notes'], hasLength(1));
+      await expectLater(limited(free: room - 1).open(pkg, tmp(b, 'd'), allowPlain: true), says('手機的空間不足，請先騰出空間再試'));
+      expect(File('${tmp(b, 'd').path}/files/images/${uid(1)}.jpg').lengthSync(), lessThan(5000),
+          reason: 'it stopped before the limit, not after the whole entry was out');
+    });
+
+    group('the number of entries, empty ones included', () {
+      Map<String, List<int>> empty(int n) => {for (var i = 0; i < n; i++) 'junk/$i': <int>[]};
+
+      test('no more than data.json, the files its notes use and a few more', () async {
+        final data = dataWith([note(5, '一張圖', body: bodyOf([picture(1)]))]);
+        final picture1 = {'images/${uid(1)}.jpg': List.filled(10, 1)};
+        final fits = zipOf(b, 'fits.zip', data, {...picture1, ...empty(ExportService.entriesSpare)});
+        expect((await service(b).open(fits, tmp(b, 'a'), allowPlain: true)).data['notes'], hasLength(1));
+        final over = zipOf(b, 'over.zip', data, {...picture1, ...empty(ExportService.entriesSpare + 1)});
+        await expectLater(service(b).open(over, tmp(b, 'b'), allowPlain: true), says('檔案內容不完整，無法匯入'));
+      });
+
+      test('and never more than the fixed limit, whatever data.json says', () async {
+        final data = dataWith([note(5, '很多圖', body: bodyOf([for (var i = 1; i <= 200; i++) picture(i)]))]);
+        final pkg = zipOf(b, 'p.zip', data, empty(60));
+        expect((await service(b).open(pkg, tmp(b, 'a'), allowPlain: true)).data['notes'], hasLength(1));
+        final limited = ExportService(
+            store: b.store, sync: b.sync, appVersion: () => '0.1.0', cloud: ({required interactive}) => cloud, entriesMost: 60);
+        await expectLater(limited.open(pkg, tmp(b, 'b'), allowPlain: true), says('檔案內容不完整，無法匯入'));
+      });
     });
 
     test('everything together may not leave the phone with less than it keeps free', () async {
