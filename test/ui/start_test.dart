@@ -309,7 +309,9 @@ void main() {
     /// Picks [file] for 匯入 and waits until the import has said [message] and finished with the file.
     Future<void> importFile(File file, String message) async {
       picker.next = file.path;
-      await tester.tap(find.ancestor(of: find.text('匯入'), matching: find.byWidgetPredicate((w) => w is ButtonStyleButton)));
+      await tap(tester, find.ancestor(of: find.text('匯入'), matching: find.byWidgetPredicate((w) => w is ButtonStyleButton)));
+      // None of them is encrypted: the user agrees to each.
+      await agreeToPlain(tester);
       // The import reads and writes real files, so it gets turns until it is done. A spinner shows
       // meanwhile, so no pumpAndSettle.
       var said = false;
@@ -403,7 +405,8 @@ void main() {
     await openMenu(tester, '匯入/匯出');
     final before = cloud.files.length;
     picker.next = package.path;
-    await tester.tap(find.ancestor(of: find.text('匯入'), matching: find.byWidgetPredicate((w) => w is ButtonStyleButton)));
+    await tap(tester, find.ancestor(of: find.text('匯入'), matching: find.byWidgetPredicate((w) => w is ButtonStyleButton)));
+    await agreeToPlain(tester);
     // Left as soon as the import has begun.
     for (var i = 0; i < 100 && service.step.value == null; i++) {
       await tester.pump(const Duration(milliseconds: 1));

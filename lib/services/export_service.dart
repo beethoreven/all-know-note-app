@@ -21,6 +21,18 @@ import 'screen_awake.dart';
 import 'sync_engine.dart';
 import 'work_notice.dart';
 
+/// What a picked file is ([ExportService.kindOf]).
+enum ExportFileKind {
+  /// An export of the app (.akn): needs the account that made it.
+  encrypted,
+
+  /// A zip: an unencrypted export or a transfer package. Anybody may have written it.
+  plain,
+
+  /// Neither: the import refuses it.
+  other,
+}
+
 class ExportProblem implements Exception {
   const ExportProblem(this.message);
 
@@ -73,8 +85,11 @@ class ImportResult {
 ///   「全知筆記」. The key lives in the app's hidden Drive area (export_keys.dart); we never see it, so only
 ///   the same Google account can import the file.
 /// - The file inside is a zip: `data.json` and one folder per MediaKind with `<id>.<ext>`.
-/// - Import also takes that zip unencrypted (a transfer package), made on a computer to bring notes from
-///   another app. The app never writes one, so an export never leaves the phone readable.
+/// - Import also takes that zip unencrypted (a transfer package): made on a computer to bring notes from
+///   another app, or written by the app's unencrypted export ([exportPlain]), which needs no account and
+///   so is the way out when the account that exported can't sign in any more. That is the only place the
+///   app writes one; its scratch copy goes as soon as it is saved, saved or not. Reading one needs the
+///   caller to say that the user has agreed to ([open]'s allowPlain): nobody can tell who wrote it.
 class ExportService {
   ExportService(
       {required this.store,
@@ -158,11 +173,14 @@ class ExportService {
 
   // ── Export ─────────────────────────────────────────────────
 
-  static String fileName(DateTime local, {String? notebook}) {
+  /// `全知筆記_匯出_<time>.akn`, or with the notebook's name for one notebook. [plain]: the unencrypted
+  /// export's, `全知筆記_不加密_<time>.zip` (`全知筆記_不加密_<notebook>_<time>.zip`).
+  static String fileName(DateTime local, {String? notebook, bool plain = false}) {
     String two(int v) => v.toString().padLeft(2, '0');
-    final what = notebook?.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_') ?? '匯出';
+    final book = notebook?.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_');
+    final what = plain ? ['不加密', ?book].join('_') : book ?? '匯出';
     return '全知筆記_${what}_${local.year}${two(local.month)}${two(local.day)}_'
-        '${two(local.hour)}${two(local.minute)}${two(local.second)}.akn';
+        '${two(local.hour)}${two(local.minute)}${two(local.second)}.${plain ? 'zip' : 'akn'}';
   }
 
   Future<List<NoteRow>> _notes(String? notebookId) async {
@@ -227,8 +245,79 @@ class ExportService {
     final drive = cloud(interactive: true);
     final key = await ExportKeys(drive).getOrCreate();
     final notes = await _notes(notebookId);
+    final (:zip, :missing) = await _pack(tmpDir, notes, notebookId, plain: false);
+    final name = fileName(TimeRules.now().toLocal(), notebook: notebookName);
+    final out = File(p.join(tmpDir.path, 'export.akn'));
+    final header = AknHeader(
+      formatVersion: formatVersion,
+      appVersion: appVersion(),
+      exportedAt: DateTime.now().toUtc().toIso8601String(),
+      keyId: key.id,
+      noncePrefix: base64.encode(AknCrypto.randomBytes(8)),
+    );
+    await AknCrypto.encryptFile(
+        plain: zip, out: out, header: header, key: key.bytes, onProgress: _percent('正在加密'));
+    await zip.delete();
+    final folderId = await _patiently(() => drive.folder(folder));
+    update('正在存到雲端硬碟');
+    await drive.upload(folderId, name, out, 'application/octet-stream', patient: true, onProgress: _percent('正在存到雲端硬碟'));
+    await out.delete();
+    AppLog.info('export.done', {'notes': notes.length, 'missing': missing});
+    return (name: name, missing: missing);
+  }
+
+  /// The unencrypted export: the same zip that an export encrypts, handed to [save] (the system's "save
+  /// as", FilePicker.saveFileFromStream) with its suggested name. Needs no account: no key, no Drive, no
+  /// upload. A file only in the cloud comes down when it can, as patiently as for an export; one that
+  /// can't be had for want of an account (none, another one, no permission) or that the cloud doesn't
+  /// have is left out and counted. A full phone or a network that stays away still ends it.
+  ///
+  /// [saved] is false when the user closed the "save as" without saving. The zip in [tmpDir] is gone
+  /// however it ended: it is every note, readable.
+  Future<({String name, int missing, bool saved})> exportPlain(
+    Directory tmpDir, {
+    String? notebookId,
+    String? notebookName,
+    required Future<Uri?> Function(String name, Stream<Uint8List> data) save,
+  }) async {
+    File? zip;
+    try {
+      final notes = await _notes(notebookId);
+      final packed = await _pack(tmpDir, notes, notebookId, plain: true, onZip: (f) => zip = f);
+      final name = fileName(TimeRules.now().toLocal(), notebook: notebookName, plain: true);
+      update('正在存檔');
+      final where = await save(name, _chunks(packed.zip));
+      if (where == null) return (name: name, missing: packed.missing, saved: false);
+      AppLog.info('export.plain_done', {'notes': notes.length, 'missing': packed.missing});
+      return (name: name, missing: packed.missing, saved: true);
+    } finally {
+      if (zip case final z?) await deleteIfThere(z);
+    }
+  }
+
+  /// [file] in pieces of 1 MiB: each piece is one call across to Android, and the stream's own 64 KB
+  /// would make thousands of them.
+  static Stream<Uint8List> _chunks(File file) async* {
+    final raf = await file.open();
+    try {
+      while (true) {
+        final chunk = await raf.read(1024 * 1024);
+        if (chunk.isEmpty) break;
+        yield chunk;
+      }
+    } finally {
+      await raf.close();
+    }
+  }
+
+  /// The zip of [notes] with their files, in [tmpDir]: data.json and one folder per MediaKind. [onZip] is
+  /// told the zip's file before anything is written into it, so that a caller can remove it whatever
+  /// happens. [plain]: the unencrypted export's rules for a file that can't be had ([exportPlain]).
+  Future<({File zip, int missing})> _pack(Directory tmpDir, List<NoteRow> notes, String? notebookId,
+      {required bool plain, void Function(File zip)? onZip}) async {
     await tmpDir.create(recursive: true);
     final zipFile = File(p.join(tmpDir.path, 'export.zip'));
+    onZip?.call(zipFile);
     final encoder = ZipFileEncoder()..create(zipFile.path);
     var missing = 0;
     try {
@@ -248,6 +337,9 @@ class ExportService {
             break;
           case Fetched.gone:
             missing++;
+          // Without an account, or with another one: the unencrypted export is made for exactly that.
+          case Fetched.signedOut || Fetched.otherAccount || Fetched.noPermission when plain:
+            missing++;
           case Fetched.noRoom:
             throw const ExportProblem('手機的空間不足，請先騰出空間再試。做到一半的檔案已經清掉');
           default:
@@ -265,24 +357,7 @@ class ExportService {
     } finally {
       await encoder.close();
     }
-    final name = fileName(TimeRules.now().toLocal(), notebook: notebookName);
-    final out = File(p.join(tmpDir.path, 'export.akn'));
-    final header = AknHeader(
-      formatVersion: formatVersion,
-      appVersion: appVersion(),
-      exportedAt: DateTime.now().toUtc().toIso8601String(),
-      keyId: key.id,
-      noncePrefix: base64.encode(AknCrypto.randomBytes(8)),
-    );
-    await AknCrypto.encryptFile(
-        plain: zipFile, out: out, header: header, key: key.bytes, onProgress: _percent('正在加密'));
-    await zipFile.delete();
-    final folderId = await _patiently(() => drive.folder(folder));
-    update('正在存到雲端硬碟');
-    await drive.upload(folderId, name, out, 'application/octet-stream', patient: true, onProgress: _percent('正在存到雲端硬碟'));
-    await out.delete();
-    AppLog.info('export.done', {'notes': notes.length, 'missing': missing});
-    return (name: name, missing: missing);
+    return (zip: zipFile, missing: missing);
   }
 
   /// Tries [ask] again while the cloud can't be reached: by now the export has taken long enough that a
@@ -301,6 +376,19 @@ class ExportService {
 
   // ── Import ─────────────────────────────────────────────────
 
+  /// What kind of file [file] is, from its first bytes: for the import page to ask what each kind needs
+  /// (an account, the user's word) before the import begins, and for [open] to refuse the same way.
+  /// [ExportFileKind.other] when it can't be read: [open] says why.
+  static Future<ExportFileKind> kindOf(File file) async {
+    try {
+      if (await AknCrypto.readHeader(file) != null) return ExportFileKind.encrypted;
+      if (await _isZip(file)) return ExportFileKind.plain;
+    } catch (e) {
+      AppLog.warn('import.kind_unknown', {'type': e.runtimeType.toString()});
+    }
+    return ExportFileKind.other;
+  }
+
   static Future<bool> _isZip(File file) async {
     final raf = await file.open();
     try {
@@ -313,14 +401,20 @@ class ExportService {
 
   static const _newer = ExportProblem('這個檔案是新版 App 匯出的，請先更新 App');
   static const _notOurs = ExportProblem('這不是全知筆記的匯出檔');
+  static const plainNotAgreed = ExportProblem('這是不加密的匯出檔，需要先確認才能匯入');
 
   /// Reads an export file or a transfer package. Returns its data and the folder with its files (one
   /// folder per MediaKind inside).
-  Future<({Map<String, Object?> data, Directory files})> open(File file, Directory tmpDir) async {
+  ///
+  /// ★ A file that isn't encrypted ([ExportFileKind.plain]) is refused unless [allowPlain]: the user has
+  ///   been told that nobody knows who wrote it, and agreed. Here and not only on the page, so that no way
+  ///   in skips the question.
+  Future<({Map<String, Object?> data, Directory files})> open(File file, Directory tmpDir, {bool allowPlain = false}) async {
     final parsed = await AknCrypto.readHeader(file);
     final File zipFile;
     if (parsed == null) {
       if (!await _isZip(file)) throw _notOurs;
+      if (!allowPlain) throw plainNotAgreed;
       // Read in place and left where it is. When it is a picker's copy and not the user's own file,
       // the import page removes it (cache_leftovers.dart).
       zipFile = file;
@@ -385,12 +479,14 @@ class ExportService {
   ///   the caller removes the picker's copy of it there (cache_leftovers.dart).
   /// - [reason] turns what went wrong into the sentence kept in [ImportResult.skipped].
   /// - [onFile] is told which file is next (0-based), for a progress line.
+  /// - [plainApproved]: the paths of the unencrypted files the user agreed to import ([open]).
   Future<ImportResult> importAll(
     List<File> files, {
     required Future<Directory> Function() scratch,
     required String Function(Object error) reason,
     Future<void> Function(File file)? afterRead,
     void Function(int index)? onFile,
+    Set<String> plainApproved = const {},
   }) async {
     var all = const ImportResult();
     for (final (i, file) in files.indexed) {
@@ -400,7 +496,7 @@ class ExportService {
         final ({Map<String, Object?> data, Directory files}) opened;
         try {
           tmp = await scratch();
-          opened = await open(file, tmp);
+          opened = await open(file, tmp, allowPlain: plainApproved.contains(file.path));
         } finally {
           await afterRead?.call(file);
         }

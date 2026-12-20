@@ -16,6 +16,7 @@ import 'package:all_know_note/services/reminder_service.dart';
 import 'package:all_know_note/services/sync_engine.dart';
 import 'package:all_know_note/state/providers.dart';
 import 'package:all_know_note/ui/editor/media_source.dart';
+import 'package:all_know_note/ui/settings/import_export_page.dart' show plainImportWarning;
 import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:file_picker/file_picker.dart';
@@ -154,6 +155,17 @@ Future<void> meanwhile(WidgetTester tester, Future<void> Function() work) async 
   expect((done, failed), (true, null));
 }
 
+/// Types 匯入 under the warning about a file that isn't encrypted, and confirms. Doesn't wait for the
+/// import: a spinner shows while it runs.
+Future<void> agreeToPlain(WidgetTester tester) async {
+  final dialog = find.byType(AlertDialog);
+  expect(find.descendant(of: dialog, matching: find.text(plainImportWarning)), findsOneWidget);
+  await tester.enterText(find.descendant(of: dialog, matching: find.byType(TextField)), '匯入');
+  await tester.pump();
+  await tester.tap(find.descendant(of: dialog, matching: find.widgetWithText(FilledButton, '匯入')));
+  await tester.pump();
+}
+
 /// Opens an entry of the ⋮ menu at the top.
 Future<void> openMenu(WidgetTester tester, String entry) async {
   await tap(tester, find.byTooltip('更多').first);
@@ -267,6 +279,41 @@ class FakeFilePicker extends FilePickerPlatform {
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
   }) async => [for (final path in all ?? [?next]) _PickedFile(path)];
+
+  /// Where "save as" writes what it is handed; null: the user closes it without saving.
+  String? saveTo;
+
+  /// The name "save as" suggested, and its MIME type.
+  String? suggested, mimeType;
+
+  @override
+  bool get supportsSaveFileFromStream => true;
+
+  @override
+  Future<Uri?> saveFileFromStream({
+    required String fileName,
+    required Stream<Uint8List> data,
+    required String mimeType,
+    String? dialogTitle,
+    String? initialDirectory,
+    Function(FilePickerStatus)? onFileSaving,
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async {
+    suggested = fileName;
+    this.mimeType = mimeType;
+    final to = saveTo;
+    if (to == null) return null;
+    final sink = File(to).openWrite();
+    try {
+      await sink.addStream(data);
+    } finally {
+      await sink.close();
+    }
+    return Uri.file(to);
+  }
 }
 
 final class _PickedFile extends PlatformFile {

@@ -1,9 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:all_know_note/core/time.dart';
 import 'package:all_know_note/data/store.dart';
 import 'package:all_know_note/domain/note.dart';
+import 'package:all_know_note/services/auth_service.dart';
 import 'package:all_know_note/services/drive_store.dart';
 import 'package:all_know_note/services/export_service.dart';
 import 'package:all_know_note/services/screen_awake.dart';
@@ -70,7 +72,7 @@ void main() {
   }
 
   Future<ImportResult> importTo(Phone p, File file) async {
-    final opened = await service(p).open(file, tmp(p, 'in'));
+    final opened = await service(p).open(file, tmp(p, 'in'), allowPlain: true);
     final r = await service(p).apply(opened.data, opened.files);
     if (tmp(p, 'in').existsSync()) tmp(p, 'in').deleteSync(recursive: true);
     return r;
@@ -90,6 +92,12 @@ void main() {
         '${f.kind.folder}/${f.name}': List.generate(f.bytes ?? 40, (i) => (i * 7 + f.name.codeUnitAt(35)) % 256),
   };
 
+  /// The time a notebook changed is the import's own, so that it reaches the other phones.
+  Object? sameButTimes(Map<String, Object?> d) => {
+        ...d,
+        'notebooks': [for (final m in (d['notebooks']! as List).cast<Map>()) {...m, 'changed_at': m['changed_at'] == 0}],
+      };
+
   test('the format is the one of the sample: imported and exported again, nothing differs', () async {
     expect(sample['format_version'], ExportService.formatVersion);
     expect({for (final n in sampleFiles.keys) n.split('/').first}, {for (final k in MediaKind.values) k.folder});
@@ -100,12 +108,7 @@ void main() {
     expect(missing, 0);
     expect(utf8.decode(file.readAsBytesSync().sublist(0, 6)), isNot(startsWith('PK')));
     final opened = await service(b).open(file, tmp(b));
-    // The time a notebook changed is the import's own, so that it reaches the other phones.
-    Object? plain(Map<String, Object?> d) => {
-          ...d,
-          'notebooks': [for (final m in (d['notebooks']! as List).cast<Map>()) {...m, 'changed_at': m['changed_at'] == 0}],
-        };
-    expect(jsonEncode(plain(opened.data)), jsonEncode(plain(sample)), reason: 'the same fields, in the same order');
+    expect(jsonEncode(sameButTimes(opened.data)), jsonEncode(sameButTimes(sample)), reason: 'the same fields, in the same order');
     for (final MapEntry(:key, :value) in sampleFiles.entries) {
       expect(md5.convert(File('${opened.files.path}/$key').readAsBytesSync()), md5.convert(value), reason: key);
     }
@@ -362,15 +365,15 @@ void main() {
     final damaged = File('${b.dir.path}/t.akn')..writeAsBytesSync([...bytes]..[bytes.length - 5] ^= 1);
     await expectLater(service(b).open(damaged, tmp(b)), says('損壞'));
     await expectLater(service(b).open(File('${b.dir.path}/o.txt')..writeAsStringSync('hello'), tmp(b)), says('不是'));
-    await expectLater(service(b).open(zipOf(b, 'photos.zip', null, {'a.jpg': [1]}), tmp(b)), says('不是'));
-    await expectLater(service(b).open(zipOf(b, 'new.zip', dataWith([], version: 2)), tmp(b)), says('更新'));
+    await expectLater(service(b).open(zipOf(b, 'photos.zip', null, {'a.jpg': [1]}), tmp(b), allowPlain: true), says('不是'));
+    await expectLater(service(b).open(zipOf(b, 'new.zip', dataWith([], version: 2)), tmp(b), allowPlain: true), says('更新'));
     cloud.files.removeWhere((_, f) => f.name.startsWith('akn_key_'));
     await expectLater(service(b).open(file, tmp(b)), says('帳號'));
   });
 
   test('paths in a package that lead elsewhere are ignored', () async {
     final pkg = zipOf(b, 'p.zip', dataWith([]), {'images/../../out.jpg': [1], 'other/x.jpg': [1], 'images/${uid(1)}.jpg': [1]});
-    final opened = await service(b).open(pkg, tmp(b));
+    final opened = await service(b).open(pkg, tmp(b), allowPlain: true);
     expect([for (final f in opened.files.listSync(recursive: true).whereType<File>()) f.path.split('/').last], ['${uid(1)}.jpg']);
     expect(pkg.existsSync(), isTrue);
   });
@@ -390,6 +393,7 @@ void main() {
           scratch: scratch,
           reason: (e) => e is ExportProblem ? e.message : '$e',
           onFile: order.add,
+          plainApproved: {for (final f in files) f.path},
           afterRead: (f) async => read.add(f.path));
       expect((r.files, r.added), (2, 2));
       expect([for (final s in r.skipped) (s.name, s.reason)], [('broken.zip', '這不是全知筆記的匯出檔')]);
@@ -397,6 +401,146 @@ void main() {
       expect(read, [for (final f in files) f.path], reason: 'a refused file is handed back too, so its copy can go');
       expect(await b.titles(), ['一', '三']);
       expect(Directory('${b.dir.path}/scratch').listSync(), isEmpty, reason: 'no file stays taken apart');
+    });
+  });
+
+  group('the unencrypted export', () {
+    var cloudAsked = 0;
+    setUp(() => cloudAsked = 0);
+
+    /// An export service whose own cloud can't be had at all: as if no account could sign in.
+    ExportService noAccount(Phone p) => ExportService(
+        store: p.store,
+        sync: p.sync,
+        appVersion: () => '0.1.0',
+        cloud: ({required interactive}) {
+          cloudAsked++;
+          throw const NotSignedIn();
+        });
+
+    /// The system's "save as" writing to [to].
+    Future<Uri?> Function(String, Stream<Uint8List>) saveTo(File to) => (name, data) async {
+          to.parent.createSync(recursive: true);
+          final sink = to.openWrite();
+          await sink.addStream(data);
+          await sink.close();
+          return Uri.file(to.path);
+        };
+
+    test('needs no account at all, and what it saves comes in on a new phone as it was', () async {
+      await importTo(a, zipOf(a, 'sample.zip', sample, sampleFiles));
+      await a.auth.signOut();
+      cloud.offline = true;
+      final calls = cloud.calls;
+      final saved = File('${a.dir.path}/saved/out.zip');
+      final out = await noAccount(a).exportPlain(tmp(a), save: saveTo(saved));
+      expect((out.saved, out.missing, cloudAsked, cloud.calls - calls), (true, 0, 0, 0));
+      expect(out.name, matches(RegExp(r'^全知筆記_不加密_\d{8}_\d{6}\.zip$')));
+      expect(saved.readAsBytesSync().sublist(0, 4), [0x50, 0x4B, 0x03, 0x04], reason: 'a plain zip, no header');
+      expect(tmp(a).listSync(), isEmpty, reason: 'the readable zip doesn\'t stay');
+
+      final fresh = await Phone.create(FakeCloud(), sub: 'u2');
+      addTearDown(fresh.dispose);
+      final opened = await service(fresh).open(saved, tmp(fresh), allowPlain: true);
+      expect(jsonEncode(sameButTimes(opened.data)), jsonEncode(sameButTimes(sample)));
+      final r = await service(fresh).apply(opened.data, opened.files);
+      expect((r.added, r.missing), (2, 0));
+      expect(await fresh.titles(), ['只有一行', '戚風蛋糕']);
+      for (final MapEntry(:key, :value) in sampleFiles.entries) {
+        expect(md5.convert(File('${fresh.dir.path}/files/$key').readAsBytesSync()), md5.convert(value), reason: key);
+      }
+    });
+
+    test('one notebook: its name is in the file\'s', () async {
+      await importTo(a, zipOf(a, 'sample.zip', sample, sampleFiles));
+      final out =
+          await noAccount(a).exportPlain(tmp(a), notebookId: uid(1), notebookName: '食譜/甜點', save: saveTo(File('${a.dir.path}/o.zip')));
+      expect(out.name, startsWith('全知筆記_不加密_食譜_甜點_'));
+      expect(out.name, endsWith('.zip'));
+    });
+
+    test('the user closing the "save as" saves nothing, and the zip is gone', () async {
+      await a.write('一則');
+      final out = await noAccount(a).exportPlain(tmp(a), save: (_, _) async => null);
+      expect(out.saved, isFalse);
+      expect(tmp(a).listSync(), isEmpty);
+    });
+
+    test('a "save as" that fails ends it, and the zip is gone', () async {
+      await a.write('一則');
+      await expectLater(
+          noAccount(a).exportPlain(tmp(a), save: (_, data) async {
+            await data.first;
+            throw const FileSystemException('cannot write');
+          }),
+          throwsA(isA<FileSystemException>()));
+      expect(tmp(a).listSync(), isEmpty);
+    });
+
+    group('files only in the cloud', () {
+      setUp(() async {
+        await a.put(shrunk(1));
+        await a.put(shrunk(2));
+        await a.write('兩張圖', bodyOf([picture(1), picture(2)]));
+        await a.sync.setNotesOn(true, media: true);
+        await a.later(const Duration(days: 30));
+        await a.sync.syncNow();
+        expect(a.files, isEmpty);
+      });
+
+      test('come down when the account is there', () async {
+        final saved = File('${b.dir.path}/o.zip');
+        final out = await service(a).exportPlain(tmp(a), save: saveTo(saved));
+        expect((out.saved, out.missing), (true, 0));
+        final opened = await service(b).open(saved, tmp(b), allowPlain: true);
+        expect(File('${opened.files.path}/images/${uid(1)}.jpg').readAsStringSync(), 'content of ${uid(1)}.jpg');
+      });
+
+      test('without an account they are left out and counted; the notes are all there', () async {
+        await a.auth.signOut();
+        final saved = File('${b.dir.path}/o.zip');
+        final out = await noAccount(a).exportPlain(tmp(a), save: saveTo(saved));
+        expect((out.saved, out.missing, cloudAsked), (true, 2, 0));
+        final fresh = await Phone.create(FakeCloud(), sub: 'u2');
+        addTearDown(fresh.dispose);
+        final opened = await service(fresh).open(saved, tmp(fresh), allowPlain: true);
+        final r = await service(fresh).apply(opened.data, opened.files);
+        expect((r.added, r.missing), (1, 2));
+        expect(await fresh.titles(), ['兩張圖']);
+      });
+
+      test('a full phone still ends it, and the zip is gone', () async {
+        cloud.beforeDownload = (_) async => throw const FileSystemException('full', '', OSError('No space left on device', 28));
+        await expectLater(service(a).exportPlain(tmp(a), save: saveTo(File('${b.dir.path}/o.zip'))),
+            throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('空間不足'))));
+        expect(File('${tmp(a).path}/export.zip').existsSync(), isFalse);
+        expect(File('${b.dir.path}/o.zip').existsSync(), isFalse, reason: 'nothing was offered for saving');
+      });
+    });
+  });
+
+  group('a file that isn\'t encrypted', () {
+    test('is told apart from an encrypted one and from one that is neither', () async {
+      await a.write('x');
+      final (encrypted, _) = await exportFrom(a);
+      expect(await ExportService.kindOf(encrypted), ExportFileKind.encrypted);
+      expect(await ExportService.kindOf(zipOf(b, 'p.zip', dataWith([]))), ExportFileKind.plain);
+      expect(await ExportService.kindOf(File('${b.dir.path}/o.txt')..writeAsStringSync('hello')), ExportFileKind.other);
+      expect(await ExportService.kindOf(File('${b.dir.path}/none')), ExportFileKind.other);
+    });
+
+    test('is refused unless the user agreed, wherever it comes in from', () async {
+      final pkg = zipOf(b, 'p.zip', dataWith([note(5, '別人寫的')]));
+      await expectLater(service(b).open(pkg, tmp(b)),
+          throwsA(isA<ExportProblem>().having((e) => e.message, 'message', '這是不加密的匯出檔，需要先確認才能匯入')));
+      var folders = 0;
+      Future<Directory> scratch() async => Directory('${b.dir.path}/scratch/${folders++}')..createSync(recursive: true);
+      final refused = await service(b).importAll([pkg], scratch: scratch, reason: (e) => '$e');
+      expect((refused.files, refused.skipped.single.reason), (0, '這是不加密的匯出檔，需要先確認才能匯入'));
+      expect(await b.titles(), isEmpty);
+      final agreed = await service(b).importAll([pkg], scratch: scratch, reason: (e) => '$e', plainApproved: {pkg.path});
+      expect((agreed.files, agreed.added), (1, 1));
+      expect(await b.titles(), ['別人寫的']);
     });
   });
 

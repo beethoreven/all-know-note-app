@@ -11,11 +11,25 @@ Future<bool> confirmDeletion(BuildContext context, {required String question, re
   return await showDialog<bool>(context: context, builder: (_) => _TypeDialog(phrase: phrase, note: note)) ?? false;
 }
 
+/// [above], then a field where [phrase] has to be typed: [confirm] stays off until it is (spaces around
+/// it don't count). Returns true only when [confirm] is pressed.
+Future<bool> typeToConfirm(BuildContext context,
+        {required List<Widget> above, required String phrase, required String hint, required String confirm}) async =>
+    await showDialog<bool>(
+        context: context,
+        builder: (_) => _TypeDialog(phrase: phrase, above: above, hint: hint, confirm: confirm)) ??
+    false;
+
 class _TypeDialog extends StatefulWidget {
-  const _TypeDialog({required this.phrase, this.note});
+  const _TypeDialog({required this.phrase, this.note, this.above, this.hint, this.confirm = '刪除'});
 
   final String phrase;
   final String? note;
+
+  /// In place of the line that asks for [phrase].
+  final List<Widget>? above;
+  final String? hint;
+  final String confirm;
 
   @override
   State<_TypeDialog> createState() => _TypeDialogState();
@@ -35,15 +49,18 @@ class _TypeDialogState extends State<_TypeDialog> {
     final c = context.colors;
     final ok = _text.text.trim() == widget.phrase;
     return AlertDialog(
+      // Scrolls: [above] may name many files, and the keyboard takes half the screen.
+      scrollable: true,
       content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text('${widget.note == null ? '' : '${widget.note}\n'}請輸入「${widget.phrase}」確認。'),
+        ...?widget.above,
+        if (widget.above == null) Text('${widget.note == null ? '' : '${widget.note}\n'}請輸入「${widget.phrase}」確認。'),
         const SizedBox(height: 12),
         TextField(
           controller: _text,
           autofocus: true,
           maxLines: 1,
           onChanged: (_) => setState(() {}),
-          decoration: InputDecoration(hintText: widget.phrase),
+          decoration: InputDecoration(hintText: widget.hint ?? widget.phrase),
         ),
       ]),
       actions: [
@@ -51,7 +68,7 @@ class _TypeDialogState extends State<_TypeDialog> {
         FilledButton(
           style: FilledButton.styleFrom(backgroundColor: c.danger, foregroundColor: Colors.white),
           onPressed: ok ? () => Navigator.pop(context, true) : null,
-          child: const Text('刪除'),
+          child: Text(widget.confirm),
         ),
       ],
     );
