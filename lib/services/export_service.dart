@@ -522,8 +522,10 @@ class ExportService {
       }
       if (data == null) throw _notOurs;
       // An export holds data.json and the files its notes use, and a package made on a computer may add
-      // a few folders: more than that is no export.
-      if (archive.length > 1 + _used(data) + entriesSpare) throw _incomplete;
+      // a few folders: more than that is no export. A Mac's own zip adds `__MACOSX/._<name>` for every
+      // file: those count only towards [entriesMost].
+      final counted = archive.where((e) => !e.name.startsWith('__MACOSX/')).length;
+      if (counted > 1 + _used(data) + entriesSpare) throw _incomplete;
       for (final entry in archive) {
         if (!entry.isFile || entry.name == 'data.json') continue;
         final parts = entry.name.split('/');

@@ -634,6 +634,26 @@ void main() {
         await expectLater(service(b).open(over, tmp(b, 'b'), allowPlain: true), says('檔案內容不完整，無法匯入'));
       });
 
+      test('a package zipped on a Mac, with its __MACOSX twin of every file, comes in', () async {
+        final data = dataWith([note(5, '很多圖', body: bodyOf([for (var i = 1; i <= 150; i++) picture(i)]))]);
+        final files = <String, List<int>>{};
+        for (final name in ['data.json', for (var i = 1; i <= 150; i++) 'images/${uid(i)}.jpg']) {
+          if (name != 'data.json') files[name] = [1, 2, 3];
+          final dir = name.contains('/') ? '${name.split('/').first}/' : '';
+          files['__MACOSX/$dir._${name.split('/').last}'] = List.filled(10, 0);
+        }
+        files['__MACOSX/'] = <int>[];
+        files['__MACOSX/images/'] = <int>[];
+        final pkg = zipOf(b, 'mac.zip', data, files);
+        final opened = await service(b).open(pkg, tmp(b), allowPlain: true);
+        expect(opened.data['notes'], hasLength(1));
+        expect(Directory('${opened.files.path}/images').listSync(), hasLength(150));
+        // They still count towards the fixed limit.
+        final limited = ExportService(
+            store: b.store, sync: b.sync, appVersion: () => '0.1.0', cloud: ({required interactive}) => cloud, entriesMost: 300);
+        await expectLater(limited.open(pkg, tmp(b, 'b'), allowPlain: true), says('檔案內容不完整，無法匯入'));
+      });
+
       test('and never more than the fixed limit, whatever data.json says', () async {
         final data = dataWith([note(5, '很多圖', body: bodyOf([for (var i = 1; i <= 200; i++) picture(i)]))]);
         final pkg = zipOf(b, 'p.zip', data, empty(60));
