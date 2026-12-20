@@ -134,11 +134,16 @@ void main() {
       await tester.tap(find.widgetWithText(FilledButton, '我了解，仍要匯出'));
     }
 
+    const cloudOnly = '有 1 個圖片或影片只在雲端。要先下載放進來（需要能連上雲端硬碟），還是只匯出手機上有的？';
+    Finder inChoice(String text) => find.descendant(
+        of: find.ancestor(of: find.text(cloudOnly), matching: find.byType(AlertDialog)), matching: find.text(text));
+
     appTest('needs no account: it is saved where the user chose, and nothing of it stays in the app', (tester) async {
       picker.saveTo = p.join(elsewhere.path, 'saved.zip');
       await pumpApp(tester, before: (s) => addNote(s, '一則'));
       await start(tester);
       await until(tester, () => exports(tester).step.value == null && find.text('匯出完成').evaluate().isNotEmpty);
+      expect(find.text(cloudOnly), findsNothing, reason: 'nothing only in the cloud: no choice to make');
       expect(find.textContaining('已存成不加密的檔案：\n${picker.suggested}'), findsOneWidget);
       expect(find.textContaining('請妥善保管，這個檔案任何人都能打開。'), findsOneWidget);
       expect(find.textContaining('只有用這個 Google 帳號'), findsNothing);
@@ -151,6 +156,36 @@ void main() {
       expect([for (final n in (data['notes'] as List).cast<Map>()) n['title']], ['一則']);
       expect(filesIn(cache), isEmpty, reason: 'the readable zip doesn\'t stay');
       await tap(tester, '好');
+    });
+
+    appTest('pictures only in the cloud: the user chooses; only what is on the phone, and they are counted',
+        (tester) async {
+      picker.saveTo = p.join(elsewhere.path, 'saved.zip');
+      const id = '00000000-0000-4000-8000-000000000001';
+      await pumpApp(tester,
+          before: (s) => addNote(s, '有圖', body: bodyOf([{NoteBody.imageType: const ImageRef(id, 10, 10).encode()}])));
+      await start(tester);
+      await until(tester, () => find.text(cloudOnly).evaluate().isNotEmpty);
+      expect(inChoice('取消'), findsOneWidget);
+      expect(inChoice('下載後放進來'), findsOneWidget);
+      await tester.tap(inChoice('只匯出手機上有的'));
+      await until(tester, () => exports(tester).step.value == null && find.text('匯出完成').evaluate().isNotEmpty);
+      expect(find.textContaining('有 1 個圖片或影片手機上沒有，沒有放進這個檔案。'), findsOneWidget);
+      expect(File(picker.saveTo!).existsSync(), isTrue);
+      await tap(tester, '好');
+    });
+
+    appTest('cancelled at the choice: nothing is made', (tester) async {
+      picker.saveTo = p.join(elsewhere.path, 'saved.zip');
+      const id = '00000000-0000-4000-8000-000000000001';
+      await pumpApp(tester,
+          before: (s) => addNote(s, '有圖', body: bodyOf([{NoteBody.imageType: const ImageRef(id, 10, 10).encode()}])));
+      await start(tester);
+      await until(tester, () => find.text(cloudOnly).evaluate().isNotEmpty);
+      await tap(tester, inChoice('取消'));
+      expect(picker.suggested, isNull);
+      expect(exports(tester).step.value, isNull);
+      expect(filesIn(cache), isEmpty);
     });
 
     appTest('the user closing the "save as": it says nothing was saved, and the zip is gone', (tester) async {

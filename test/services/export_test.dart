@@ -433,7 +433,7 @@ void main() {
       cloud.offline = true;
       final calls = cloud.calls;
       final saved = File('${a.dir.path}/saved/out.zip');
-      final out = await noAccount(a).exportPlain(tmp(a), save: saveTo(saved));
+      final out = await noAccount(a).exportPlain(tmp(a), download: true, save: saveTo(saved));
       expect((out.saved, out.missing, cloudAsked, cloud.calls - calls), (true, 0, 0, 0));
       expect(out.name, matches(RegExp(r'^全知筆記_不加密_\d{8}_\d{6}\.zip$')));
       expect(saved.readAsBytesSync().sublist(0, 4), [0x50, 0x4B, 0x03, 0x04], reason: 'a plain zip, no header');
@@ -454,14 +454,14 @@ void main() {
     test('one notebook: its name is in the file\'s', () async {
       await importTo(a, zipOf(a, 'sample.zip', sample, sampleFiles));
       final out =
-          await noAccount(a).exportPlain(tmp(a), notebookId: uid(1), notebookName: '食譜/甜點', save: saveTo(File('${a.dir.path}/o.zip')));
+          await noAccount(a).exportPlain(tmp(a), download: true, notebookId: uid(1), notebookName: '食譜/甜點', save: saveTo(File('${a.dir.path}/o.zip')));
       expect(out.name, startsWith('全知筆記_不加密_食譜_甜點_'));
       expect(out.name, endsWith('.zip'));
     });
 
     test('the user closing the "save as" saves nothing, and the zip is gone', () async {
       await a.write('一則');
-      final out = await noAccount(a).exportPlain(tmp(a), save: (_, _) async => null);
+      final out = await noAccount(a).exportPlain(tmp(a), download: true, save: (_, _) async => null);
       expect(out.saved, isFalse);
       expect(tmp(a).listSync(), isEmpty);
     });
@@ -469,7 +469,7 @@ void main() {
     test('a "save as" that fails ends it, and the zip is gone', () async {
       await a.write('一則');
       await expectLater(
-          noAccount(a).exportPlain(tmp(a), save: (_, data) async {
+          noAccount(a).exportPlain(tmp(a), download: true, save: (_, data) async {
             await data.first;
             throw const FileSystemException('cannot write');
           }),
@@ -490,7 +490,7 @@ void main() {
 
       test('come down when the account is there', () async {
         final saved = File('${b.dir.path}/o.zip');
-        final out = await service(a).exportPlain(tmp(a), save: saveTo(saved));
+        final out = await service(a).exportPlain(tmp(a), download: true, save: saveTo(saved));
         expect((out.saved, out.missing), (true, 0));
         final opened = await service(b).open(saved, tmp(b), allowPlain: true);
         expect(File('${opened.files.path}/images/${uid(1)}.jpg').readAsStringSync(), 'content of ${uid(1)}.jpg');
@@ -499,7 +499,7 @@ void main() {
       test('without an account they are left out and counted; the notes are all there', () async {
         await a.auth.signOut();
         final saved = File('${b.dir.path}/o.zip');
-        final out = await noAccount(a).exportPlain(tmp(a), save: saveTo(saved));
+        final out = await noAccount(a).exportPlain(tmp(a), download: true, save: saveTo(saved));
         expect((out.saved, out.missing, cloudAsked), (true, 2, 0));
         final fresh = await Phone.create(FakeCloud(), sub: 'u2');
         addTearDown(fresh.dispose);
@@ -509,9 +509,36 @@ void main() {
         expect(await fresh.titles(), ['兩張圖']);
       });
 
+      test('only what is on the phone: the cloud isn\'t touched at all, and the rest is counted', () async {
+        await a.put(shrunk(3));
+        await a.write('手機上的', bodyOf([picture(3)]));
+        expect(await service(a).onlyInCloud(), 2);
+        final saved = File('${b.dir.path}/o.zip');
+        final calls = cloud.calls;
+        final out = await noAccount(a).exportPlain(tmp(a), download: false, save: saveTo(saved));
+        expect((out.saved, out.missing, cloudAsked, cloud.calls - calls), (true, 2, 0, 0));
+        final opened = await service(b).open(saved, tmp(b), allowPlain: true);
+        expect([for (final f in opened.files.listSync(recursive: true).whereType<File>()) f.path.split('/').last],
+            ['${uid(3)}.jpg']);
+        expect((opened.data['notes']! as List).length, 2);
+        expect(tmp(a).listSync(), isEmpty);
+      });
+
+      test('an account that fails in a way nobody knows ends the download, and the message offers the other choice',
+          () async {
+        cloud.beforeDownload = (_) async =>
+            throw const GoogleSignInException(code: GoogleSignInExceptionCode.unknownError, description: 'account removed');
+        await expectLater(
+            service(a).exportPlain(tmp(a), download: true, save: saveTo(File('${b.dir.path}/o.zip'))),
+            throwsA(isA<ExportProblem>()
+                .having((e) => e.message, 'message', endsWith('。${ExportService.onlyOnPhoneHint}'))));
+        expect(tmp(a).listSync(), isEmpty);
+        expect(File('${b.dir.path}/o.zip').existsSync(), isFalse);
+      });
+
       test('a full phone still ends it, and the zip is gone', () async {
         cloud.beforeDownload = (_) async => throw const FileSystemException('full', '', OSError('No space left on device', 28));
-        await expectLater(service(a).exportPlain(tmp(a), save: saveTo(File('${b.dir.path}/o.zip'))),
+        await expectLater(service(a).exportPlain(tmp(a), download: true, save: saveTo(File('${b.dir.path}/o.zip'))),
             throwsA(isA<ExportProblem>().having((e) => e.message, 'message', contains('空間不足'))));
         expect(File('${tmp(a).path}/export.zip').existsSync(), isFalse);
         expect(File('${b.dir.path}/o.zip').existsSync(), isFalse, reason: 'nothing was offered for saving');
@@ -541,6 +568,70 @@ void main() {
       final agreed = await service(b).importAll([pkg], scratch: scratch, reason: (e) => '$e', plainApproved: {pkg.path});
       expect((agreed.files, agreed.added), (1, 1));
       expect(await b.titles(), ['別人寫的']);
+    });
+  });
+
+  group('what an import takes out of a file is counted as it comes out', () {
+    Matcher says(String what) => throwsA(isA<ExportProblem>().having((e) => e.message, 'message', what));
+
+    /// [zip] with every size it states, in the entry's header and in the list at the end, set to [size].
+    File lying(File zip, int size) {
+      final bytes = zip.readAsBytesSync();
+      final view = ByteData.sublistView(bytes);
+      for (var i = 0; i + 4 <= bytes.length; i++) {
+        final sig = view.getUint32(i, Endian.little);
+        if (sig == 0x04034b50) view.setUint32(i + 22, size, Endian.little);
+        if (sig == 0x02014b50) view.setUint32(i + 24, size, Endian.little);
+      }
+      return zip..writeAsBytesSync(bytes);
+    }
+
+    test('a data.json larger than it says is refused, not cut short', () async {
+      final data = dataWith([note(5, '說謊的', body: textBody('很長' * 500))]);
+      final pkg = lying(zipOf(b, 'p.zip', data), 40);
+      await expectLater(service(b).open(pkg, tmp(b), allowPlain: true), says('檔案內容不完整，無法匯入'));
+    });
+
+    test('a data.json larger than 64 MB is refused', () async {
+      final big = File('${b.dir.path}/big.zip');
+      final json = Uint8List(ExportService.dataJsonMost + 1)..fillRange(0, ExportService.dataJsonMost + 1, 0x20);
+      big.writeAsBytesSync(ZipEncoder().encode(Archive()..addFile(ArchiveFile('data.json', json.length, json))));
+      expect(big.lengthSync(), lessThan(1024 * 1024), reason: 'small to carry, big once taken out');
+      await expectLater(service(b).open(big, tmp(b), allowPlain: true), says('檔案內容不完整，無法匯入'));
+    });
+
+    test('everything together may not leave the phone with less than it keeps free', () async {
+      var free = ExportService.keepFree + 3000;
+      final s = ExportService(
+          store: b.store,
+          sync: b.sync,
+          appVersion: () => '0.1.0',
+          cloud: ({required interactive}) => cloud,
+          freeBytes: () async => free);
+      Map<String, List<int>> pictures(int n) => {for (var i = 1; i <= n; i++) 'images/${uid(i)}.jpg': List.filled(1000, i)};
+      final data = dataWith([note(5, '圖', body: bodyOf([picture(1)]))]);
+      final fits = zipOf(b, 'fits.zip', data, pictures(2));
+      final opened = await s.open(fits, tmp(b, 'fits'), allowPlain: true);
+      expect(File('${opened.files.path}/images/${uid(2)}.jpg').lengthSync(), 1000);
+
+      await expectLater(s.open(zipOf(b, 'more.zip', data, pictures(3)), tmp(b, 'more'), allowPlain: true),
+          says('手機的空間不足，請先騰出空間再試'));
+      // A size it states that is small doesn't get the rest in.
+      await expectLater(s.open(lying(zipOf(b, 'lie.zip', data, pictures(3)), 10), tmp(b, 'lie'), allowPlain: true),
+          throwsA(isA<ExportProblem>()));
+      free = 0;
+      await expectLater(s.open(fits, tmp(b, 'none'), allowPlain: true), says('手機的空間不足，請先騰出空間再試'));
+    });
+
+    test('free room that can\'t be told leaves only the full phone to stop it', () async {
+      final s = ExportService(
+          store: b.store,
+          sync: b.sync,
+          appVersion: () => '0.1.0',
+          cloud: ({required interactive}) => cloud,
+          freeBytes: () async => throw StateError('no platform'));
+      final pkg = zipOf(b, 'p.zip', dataWith([note(5, '一')]), {'images/${uid(1)}.jpg': [1, 2, 3]});
+      expect((await s.open(pkg, tmp(b), allowPlain: true)).data['notes'], hasLength(1));
     });
   });
 

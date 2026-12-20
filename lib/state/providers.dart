@@ -157,6 +157,10 @@ final Provider<ExportService> exportServiceProvider = Provider<ExportService>((r
     awake: ref.watch(screenAwakeProvider),
     notice: ref.watch(workNoticeProvider),
     signingOut: () => ref.read(accountWipeProvider).wiping.value,
+    freeBytes: () async {
+      final mb = (await PlatformInfo.state())['storage_free_mb'];
+      return mb is int ? mb * 1024 * 1024 : null;
+    },
   );
 });
 

@@ -359,10 +359,30 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
         ],
       ),
     );
-    if (ok == true && mounted) await _exportPlain(book);
+    if (ok != true || !mounted) return;
+    // Counted on the phone only: the account that has them may be gone.
+    final cloudOnly = await ref.read(exportServiceProvider).onlyInCloud(notebookId: book?.id);
+    if (!mounted) return;
+    var download = false;
+    if (cloudOnly > 0) {
+      final choice = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          content: Text('有 $cloudOnly 個圖片或影片只在雲端。要先下載放進來（需要能連上雲端硬碟），還是只匯出手機上有的？'),
+          actions: [
+            TextButton(autofocus: true, onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('只匯出手機上有的')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('下載後放進來')),
+          ],
+        ),
+      );
+      if (choice == null || !mounted) return;
+      download = choice;
+    }
+    await _exportPlain(book, download: download);
   }
 
-  Future<void> _exportPlain(Notebook? book) async {
+  Future<void> _exportPlain(Notebook? book, {required bool download}) async {
     // Android's picker can (android_file_picker 2.4.1); the whole file in memory instead could end the app.
     if (!FilePicker.supportsSaveFileFromStream) {
       toast(context, '這支手機不能用這種方式存檔', duration: const Duration(seconds: 5));
@@ -382,6 +402,7 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
         out = await service.exportPlain(tmp,
             notebookId: book?.id,
             notebookName: book?.name,
+            download: download,
             save: (name, data) => FilePicker.saveFileFromStream(fileName: name, data: data, mimeType: 'application/zip'));
       } finally {
         // The zip is every note, readable: it goes before anything else happens.
@@ -392,7 +413,9 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
         say('沒有存檔');
         return;
       }
-      final lacks = out.missing == 0 ? '' : '有 ${out.missing} 個圖片或影片拿不到，沒有放進這個檔案。';
+      final lacks = out.missing == 0
+          ? ''
+          : '有 ${out.missing} 個圖片或影片${download ? '拿不到' : '手機上沒有'}，沒有放進這個檔案。';
       if (mounted) {
         await showDialog<void>(
           context: context,

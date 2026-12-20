@@ -99,10 +99,15 @@ class ExportService {
       this.awake,
       this.notice,
       this.signingOut,
+      this.freeBytes,
       this.retryPause = const Duration(seconds: 5)});
 
   /// Whether signing out is deleting this phone's data (AccountWipe.wiping): nothing starts then.
   final bool Function()? signingOut;
+
+  /// The phone's free room in bytes, null when it can't be told: an import takes out no more than that
+  /// allows ([keepFree]).
+  final Future<int?> Function()? freeBytes;
 
   /// How many files come down at the same time. Most are a few MB at the most: one after another, most of the
   /// time goes to waiting for Drive's answers.
@@ -266,11 +271,33 @@ class ExportService {
     return (name: name, missing: missing);
   }
 
+  /// How many pictures, GIFs and videos of the notes (everything, or one notebook) aren't on the phone:
+  /// only the cloud may have them. Looks on the phone only.
+  Future<int> onlyInCloud({String? notebookId}) async {
+    var n = 0;
+    for (final f in _files(await _notes(notebookId)).values) {
+      if (!await store.mediaFile(f).exists() && !await store.cachedFile(f).exists()) n++;
+    }
+    return n;
+  }
+
+  /// Added to what went wrong while downloading for the unencrypted export.
+  static const onlyOnPhoneHint = '也可以改選「只匯出手機上有的」。';
+
+  static const _noRoomToMake = ExportProblem('手機的空間不足，請先騰出空間再試。做到一半的檔案已經清掉');
+
   /// The unencrypted export: the same zip that an export encrypts, handed to [save] (the system's "save
   /// as", FilePicker.saveFileFromStream) with its suggested name. Needs no account: no key, no Drive, no
-  /// upload. A file only in the cloud comes down when it can, as patiently as for an export; one that
-  /// can't be had for want of an account (none, another one, no permission) or that the cloud doesn't
-  /// have is left out and counted. A full phone or a network that stays away still ends it.
+  /// upload.
+  ///
+  /// The files only in the cloud ([onlyInCloud]) are the user's choice:
+  /// - [download] false: the cloud isn't touched at all (no token, no Drive, not even asked whether
+  ///   anybody is signed in); they are left out and counted. For an account that is gone: asking for its
+  ///   token may fail in ways that look like a network that is away, and end the export only after
+  ///   minutes.
+  /// - [download] true: they come down as patiently as for an export. One that can't be had for want of
+  ///   an account (none, another one, no permission) or that the cloud doesn't have is left out and
+  ///   counted. A full phone ends it; so does anything else, with [onlyOnPhoneHint] added.
   ///
   /// [saved] is false when the user closed the "save as" without saving. The zip in [tmpDir] is gone
   /// however it ended: it is every note, readable.
@@ -278,12 +305,23 @@ class ExportService {
     Directory tmpDir, {
     String? notebookId,
     String? notebookName,
+    required bool download,
     required Future<Uri?> Function(String name, Stream<Uint8List> data) save,
   }) async {
     File? zip;
     try {
       final notes = await _notes(notebookId);
-      final packed = await _pack(tmpDir, notes, notebookId, plain: true, onZip: (f) => zip = f);
+      final ({File zip, int missing}) packed;
+      try {
+        packed = await _pack(tmpDir, notes, notebookId, plain: true, download: download, onZip: (f) => zip = f);
+      } catch (e) {
+        if (!download || identical(e, _noRoomToMake) || isNoRoom(e)) rethrow;
+        final what = switch (e) {
+          ExportProblem(:final message) || CloudError(:final message) => message,
+          _ => '有圖片或影片現在下載不到',
+        };
+        throw ExportProblem('${what.replaceFirst(RegExp(r'[。.]$'), '')}。$onlyOnPhoneHint');
+      }
       final name = fileName(TimeRules.now().toLocal(), notebook: notebookName, plain: true);
       update('正在存檔');
       final where = await save(name, _chunks(packed.zip));
@@ -312,9 +350,10 @@ class ExportService {
 
   /// The zip of [notes] with their files, in [tmpDir]: data.json and one folder per MediaKind. [onZip] is
   /// told the zip's file before anything is written into it, so that a caller can remove it whatever
-  /// happens. [plain]: the unencrypted export's rules for a file that can't be had ([exportPlain]).
+  /// happens. [plain]: the unencrypted export's rules for a file that can't be had ([exportPlain]);
+  /// [download] false: only what is on the phone, nothing is downloaded.
   Future<({File zip, int missing})> _pack(Directory tmpDir, List<NoteRow> notes, String? notebookId,
-      {required bool plain, void Function(File zip)? onZip}) async {
+      {required bool plain, bool download = true, void Function(File zip)? onZip}) async {
     await tmpDir.create(recursive: true);
     final zipFile = File(p.join(tmpDir.path, 'export.zip'));
     onZip?.call(zipFile);
@@ -330,8 +369,8 @@ class ExportService {
       Future<void> pack(MediaFile f) async {
         // ★ They arrive side by side, but go into the zip one after another: two at once would write into each
         //   other. Stored, not compressed again: they all are already.
-        final got = await sync.withFile(f, tmpDir,
-            (file) => inTurn(() => encoder.addFile(file, '${f.kind.folder}/${f.name}', ZipFileEncoder.store)));
+        Future<void> add(File file) => inTurn(() => encoder.addFile(file, '${f.kind.folder}/${f.name}', ZipFileEncoder.store));
+        final got = download ? await sync.withFile(f, tmpDir, add) : await _fromPhone(f, add);
         switch (got) {
           case Fetched.ok:
             break;
@@ -341,7 +380,7 @@ class ExportService {
           case Fetched.signedOut || Fetched.otherAccount || Fetched.noPermission when plain:
             missing++;
           case Fetched.noRoom:
-            throw const ExportProblem('手機的空間不足，請先騰出空間再試。做到一半的檔案已經清掉');
+            throw _noRoomToMake;
           default:
             throw ExportProblem('有${f.kind.label}現在下載不到（${got.why}），請稍後再試');
         }
@@ -358,6 +397,21 @@ class ExportService {
       await encoder.close();
     }
     return (zip: zipFile, missing: missing);
+  }
+
+  /// Runs [use] on the phone's own copy of [f] or the cached one; [Fetched.gone] when it has neither.
+  /// Never downloads.
+  Future<Fetched> _fromPhone(MediaFile f, Future<void> Function(File file) use) async {
+    for (final file in [store.mediaFile(f), store.cachedFile(f)]) {
+      if (!await file.exists()) continue;
+      try {
+        await use(file);
+        return Fetched.ok;
+      } on PathNotFoundException {
+        // Moved or deleted between being found and being opened. It is in the next place.
+      }
+    }
+    return Fetched.gone;
   }
 
   /// Tries [ask] again while the cloud can't be reached: by now the export has taken long enough that a
@@ -435,28 +489,44 @@ class ExportService {
     final folders = {for (final k in MediaKind.values) k.folder};
     final files = Directory(p.join(tmpDir.path, 'files'));
     Map<String, Object?>? data;
+    // ★ What is taken out is counted as it is written, not taken from the sizes the zip states: anybody may
+    //   have made it. data.json is held in memory, so it has a limit of its own; everything together may
+    //   not leave the phone with less than [keepFree].
+    final room = await _roomToUnpack();
+    var unpacked = 0;
+    // [most] with [over] when it is the smaller limit; the room left with [_noRoomToUnpack] when that is.
+    _Capped capped(OutputStream out, int? most, ExportProblem over) {
+      final left = room == null ? null : room - unpacked;
+      return most != null && (left == null || most <= left) ? _Capped(out, most, over) : _Capped(out, left, _noRoomToUnpack);
+    }
     final input = InputFileStream(zipFile.path);
     try {
       for (final entry in ZipDecoder().decodeStream(input)) {
         if (!entry.isFile) continue;
         final parts = entry.name.split('/');
         if (entry.name == 'data.json') {
-          final json = jsonDecode(utf8.decode(entry.content as List<int>));
+          final out = capped(OutputMemoryStream(), dataJsonMost, _incomplete);
+          entry.writeContent(out);
+          unpacked += out.written;
+          final json = jsonDecode(utf8.decode(out.output.getBytes()));
           if (json is Map) data = json.cast<String, Object?>();
         } else if (parts.length == 2 && folders.contains(parts[0]) && _plainName.hasMatch(parts[1])) {
           final target = File(p.join(files.path, parts[0], parts[1]));
           await target.parent.create(recursive: true);
           // Straight to a file: a video is tens of megabytes.
-          final out = OutputFileStream(target.path);
+          final out = capped(OutputFileStream(target.path), null, _incomplete);
           try {
             entry.writeContent(out);
           } finally {
             await out.close();
+            unpacked += out.written;
           }
         }
       }
+    } on _TooMuch catch (e) {
+      throw e.problem;
     } on FormatException {
-      throw const ExportProblem('檔案內容不完整，無法匯入');
+      throw _incomplete;
     } finally {
       await input.close();
     }
@@ -469,6 +539,27 @@ class ExportService {
   }
 
   static final _plainName = RegExp(r'^[A-Za-z0-9_-]{1,64}\.[a-z0-9]{1,5}$');
+
+  static const _incomplete = ExportProblem('檔案內容不完整，無法匯入');
+  static const _noRoomToUnpack = ExportProblem('手機的空間不足，請先騰出空間再試');
+
+  /// The most data.json may hold once taken out of the zip: far more than any real export's.
+  static const dataJsonMost = 64 * 1024 * 1024;
+
+  /// What an import leaves free on the phone at the least, for the notes' database and everything else.
+  static const keepFree = 100 * 1024 * 1024;
+
+  /// How much an import may take out of one file: the phone's free room less [keepFree]. null when the
+  /// free room can't be told: then only a full phone stops it.
+  Future<int?> _roomToUnpack() async {
+    try {
+      final free = await freeBytes?.call();
+      return free == null ? null : (free - keepFree).clamp(0, free);
+    } catch (e) {
+      AppLog.warn('import.free_room_unknown', {'type': e.runtimeType.toString()});
+      return null;
+    }
+  }
 
   /// Imports [files] one after another. A file that can't be imported is left out with its reason
   /// and the next one goes on: one bad file doesn't cost the others.
@@ -651,4 +742,81 @@ class ExportService {
     await store.addMedia(f);
     return true;
   }
+}
+
+/// Thrown by [_Capped]: out of the zip decoder's own handling (it isn't a FormatException).
+class _TooMuch implements Exception {
+  const _TooMuch(this.problem);
+
+  final ExportProblem problem;
+}
+
+/// Passes what is written on to [output], counting it, and throws [_TooMuch] with [over] before more than
+/// [most] bytes (null: no limit) would have been written.
+class _Capped extends OutputStream {
+  _Capped(this.output, this.most, this.over) : super(byteOrder: output.byteOrder);
+
+  final OutputStream output;
+  final int? most;
+  final ExportProblem over;
+  int written = 0;
+
+  void _add(int count) {
+    if (most case final most? when written + count > most) throw _TooMuch(over);
+    written += count;
+  }
+
+  @override
+  int get length => output.length;
+
+  @override
+  void open() => output.open();
+
+  @override
+  Future<void> close() => output.close();
+
+  @override
+  void closeSync() => output.closeSync();
+
+  @override
+  bool get isOpen => output.isOpen;
+
+  @override
+  void clear() => output.clear();
+
+  @override
+  void flush() => output.flush();
+
+  @override
+  void writeByte(int value) {
+    _add(1);
+    output.writeByte(value);
+  }
+
+  @override
+  void writeBytes(List<int> bytes, {int? length}) {
+    _add(length ?? bytes.length);
+    output.writeBytes(bytes, length: length);
+  }
+
+  @override
+  void writeRange(Uint8List bytes, int start, int end) {
+    _add(end - start);
+    output.writeRange(bytes, start, end);
+  }
+
+  @override
+  void writeStream(InputStream stream) {
+    _add(stream.length);
+    output.writeStream(stream);
+  }
+
+  @override
+  void writeBackReference(int distance, int count) {
+    _add(count);
+    output.writeBackReference(distance, count);
+  }
+
+  @override
+  Uint8List subset(int start, [int? end]) => output.subset(start, end);
 }
