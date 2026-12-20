@@ -46,6 +46,20 @@ void main() {
     }
   });
 
+  appTest('a small screen with text at twice the size: the tab bar does not overflow on any tab', (tester) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await pumpApp(tester, size: const Size(720, 1280));
+    expect(tester.takeException(), isNull);
+    for (final tab in ['筆記', '記事本', '星號', '搜尋']) {
+      expect(find.text(tab), findsOneWidget);
+    }
+    for (final tab in ['記事本', '星號', '搜尋', '筆記']) {
+      await tap(tester, tab);
+      expect(tester.takeException(), isNull, reason: '選到「$tab」時圖示變大、字變粗');
+    }
+  });
+
   appTest('first launch → name → 打開: both cloud switches are on', (tester) async {
     GoogleSignInPlatform.instance = FakeGoogle();
     final store = await pumpApp(tester, name: null, signedIn: true, overrides: [syncWith(FakeCloud())]);
