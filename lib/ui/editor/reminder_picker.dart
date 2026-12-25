@@ -29,14 +29,16 @@ Future<({int? at})?> pickReminder(BuildContext context, int? now) async {
   if (i == remove) return (at: null);
   if (quick[i].$2 case final at?) return (at: at.millisecondsSinceEpoch);
 
-  final start = now == null || now < clock.millisecondsSinceEpoch
+  final last = DateTime(clock.year + 10, 12, 31);
+  // One set elsewhere may lie outside what can be picked here.
+  final start = now == null || now < clock.millisecondsSinceEpoch || now > last.millisecondsSinceEpoch
       ? clock.add(const Duration(hours: 1))
       : DateTime.fromMillisecondsSinceEpoch(now);
   final day = await showDatePicker(
       context: context,
       initialDate: start,
       firstDate: DateTime(clock.year, clock.month, clock.day),
-      lastDate: DateTime(clock.year + 10, 12, 31));
+      lastDate: last);
   if (day == null || !context.mounted) return null;
   final time = await showTimePicker(context: context, initialTime: TimeOfDay.fromDateTime(start));
   if (time == null || !context.mounted) return null;

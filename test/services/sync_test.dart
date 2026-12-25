@@ -514,6 +514,19 @@ void main() {
     });
   }
 
+  test('a time in the cloud that can\'t be right becomes now on the phone that brings it in', () async {
+    final n = await a.write('怪時間');
+    await a.sync.setNotesOn(true);
+    final entry = cloud.files.values.singleWhere((e) => e.name == 'akn_note_${n.id}.json');
+    final m = (jsonDecode(utf8.decode(entry.bytes)) as Map).cast<String, Object?>();
+    const never = 9000000000000000;
+    entry.bytes = utf8.encode(jsonEncode({...m, 'updated_at': never, 'created_at': never, 'remind_at': never}));
+    await b.sync.setNotesOn(true);
+    final brought = (await b.store.byId(n.id))!, latest = TimeRules.nowMs();
+    expect(brought.updatedAt, lessThanOrEqualTo(latest));
+    expect((brought.createdAt <= latest, brought.remindAt), (true, null));
+  });
+
   test('a file that always reads as changed doesn\'t keep the sync going round', () async {
     final n = await a.write('一');
     await a.sync.setNotesOn(true);

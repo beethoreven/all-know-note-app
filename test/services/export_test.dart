@@ -84,6 +84,19 @@ void main() {
     return opened.data;
   }
 
+  test('a time in a file that can\'t be right becomes now, and doesn\'t replace the note that is here', () async {
+    final now = DateTime.utc(2026, 12, 25, 4), ms = now.millisecondsSinceEpoch;
+    TimeRules.now = () => now;
+    const never = 9000000000000000;
+    Map<String, Object?> odd(String title) => {...note(1, title, updated: never), 'created_at': -5, 'remind_at': never};
+    await importTo(b, zipOf(b, 'odd.zip', dataWith([odd('怪時間'), note(2, '正常', updated: 1000)])));
+    final brought = (await b.store.byId(uid(1)))!;
+    expect((brought.updatedAt, brought.createdAt, brought.remindAt), (ms, ms, null));
+    expect((await b.store.byId(uid(2)))!.updatedAt, 1000);
+    final again = await importTo(b, zipOf(b, 'again.zip', dataWith([odd('換掉它')])));
+    expect((again.kept, (await b.store.byId(uid(1)))!.title), (1, '怪時間'));
+  });
+
   /// The sample's files, by their path inside an export.
   final sample = (jsonDecode(File('test/fixtures/export_v1.json').readAsStringSync()) as Map).cast<String, Object?>();
   final sampleFiles = {

@@ -55,7 +55,7 @@ abstract final class AppLog {
     _log('error', code, {
       ...fields,
       'type': error.runtimeType.toString(),
-      'msg': redact(error.toString()),
+      'msg': redact(_reason(error)),
       if (stack != null) 'stack': _shortStack(stack),
     }, allowText: true);
   }
@@ -176,10 +176,26 @@ abstract final class AppLog {
     return out;
   }
 
+  static final _databaseError = RegExp(r'SqliteException\(\d+\)');
+
+  /// 錯誤的說明,不含資料本身。
+  ///
+  /// ★ 資料庫的錯誤訊息會附上整句 SQL 和正在寫入的值(筆記的標題與內文),FormatException 會附上讀不懂的那段
+  ///   原文;遮蔽只認得固定的樣式,認不出這些。所以前者只留錯誤代碼(例如 13 是空間已滿),後者只留說明。
+  static String _reason(Object error) {
+    if (error is FormatException) return error.message;
+    final text = error.toString();
+    if (!text.contains('SqliteException(')) return text;
+    return {for (final m in _databaseError.allMatches(text)) m[0]!}.join(', ');
+  }
+
   static String _shortStack(StackTrace stack) =>
       stack.toString().split('\n').where((l) => l.trim().isNotEmpty).take(25).map(redact).join('\n');
 
-  static final _email = RegExp(r'[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}');
+  // ★ 以「一長串字」開頭的樣式不能沒有限制(這裡和 _fileName):每個字都會當成開頭,各往後找一遍,沒有空白的
+  //   一萬多字就要好幾秒。@ 前面最多 64 字是 Email 的規格。這裡不能像 _fileName 一樣看前一個字:兩個 Email
+  //   緊接在一起時,第二個會漏掉。
+  static final _email = RegExp(r'[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}');
   static final _jwt = RegExp(r'eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+');
   static final _token = RegExp(r'\b(?:ya29|1//)[A-Za-z0-9_\-.]+');
   static final _bearer = RegExp(r'(Bearer\s+)\S+', caseSensitive: false);
@@ -190,7 +206,8 @@ abstract final class AppLog {
       r'(?<![\w(])\(?0\d{1,2}\)?[-\s]?\d{3,4}[-\s]?\d{4}(?!\d)');
   // Android ID 這類 16 位十六進位的裝置識別碼。
   static final _deviceId = RegExp(r'\b[0-9a-fA-F]{16}\b');
-  static final _fileName = RegExp(r'[^\s/\\:"]+\.(akn|otf|ttf|gz|jpg|jpeg|png|webp|gif|heic|heif|mp4|json|zip|sqlite)\b', caseSensitive: false);
+  // 只從一串字的第一個字開始找;一串裡有副檔名的話,從頭就找得到。
+  static final _fileName = RegExp(r'(?<![^\s/\\:"])[^\s/\\:"]+\.(akn|otf|ttf|gz|jpg|jpeg|png|webp|gif|heic|heif|mp4|json|zip|sqlite)\b', caseSensitive: false);
   static final _ip = RegExp(r'\b\d{1,3}(?:\.\d{1,3}){3}\b');
   // 雲端硬碟的檔案編號這類長字串;紀錄的 UUID 保留(除錯需要),所以排除 UUID 的形狀。
   // 前後都要是整段字串的邊界(不能接在字母、數字、- 後面),否則 UUID 第一段之後的 27 個字會被當成檔案編號。

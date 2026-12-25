@@ -201,7 +201,9 @@ class ReminderService {
     final notes = _notes, on = _on;
     if (notes == null || on == null) return;
     final now = TimeRules.nowMs();
-    final coming = on ? [for (final n in notes) if (n.remindAt! > now) n] : <NoteSummary>[];
+    final coming = on
+        ? [for (final n in notes) if (n.remindAt! > now && TimeRules.onCalendar(n.remindAt!)) n]
+        : <NoteSummary>[];
     coming.sort((a, b) => a.remindAt!.compareTo(b.remindAt!));
     final had = {for (final s in await _platform.scheduled()) s.id: s};
     final wanted = <int, Scheduled>{};

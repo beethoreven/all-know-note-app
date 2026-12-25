@@ -428,7 +428,7 @@ extension _SyncNotes on SyncEngine {
           'meta_at': final int metaAt,
           'meta_rev': final String metaRev,
         }) {
-      final columns = Store.bodyColumns(body);
+      final columns = Store.bodyColumns(body), now = TimeRules.nowMs();
       return NoteRow(
         id: id,
         notebookId: notebook,
@@ -437,13 +437,14 @@ extension _SyncNotes on SyncEngine {
         bodyPlain: columns.bodyPlain.value,
         media: columns.media.value,
         unknown: columns.unknown.value,
-        createdAt: createdAt,
-        updatedAt: updatedAt,
+        // A phone with an earlier version may have sent up what an import file claimed (ExportService.apply).
+        createdAt: TimeRules.canBePast(createdAt) ? createdAt : now,
+        updatedAt: TimeRules.canBePast(updatedAt) ? updatedAt : now,
         contentRev: contentRev,
         cloudContentRev: contentRev,
         starred: starred,
         tags: jsonEncode(tags.whereType<String>().toList()),
-        remindAt: m['remind_at'] is int ? m['remind_at'] as int : null,
+        remindAt: switch (m['remind_at']) { final int at when TimeRules.onCalendar(at) => at, _ => null },
         trashedAt: m['trashed_at'] is int ? m['trashed_at'] as int : null,
         deleted: deleted,
         metaAt: metaAt,

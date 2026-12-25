@@ -60,10 +60,23 @@ abstract final class TimeRules {
 
   /// Milliseconds since the epoch, UTC. Used for created/updated stamps.
   static int nowMs() => now().toUtc().millisecondsSinceEpoch;
+
+  /// The end of the year 9999. Dart can't make a date of every number: one far enough off throws.
+  static const _lastMs = 253402300799999;
+
+  /// Whether [ms] is a moment that can be shown as a date. A time in a file or in the cloud can be any number.
+  static bool onCalendar(int ms) => ms >= 0 && ms <= _lastMs;
+
+  /// Whether something can have been written at [ms]: since 1970 and not after tomorrow (the clocks of two
+  /// phones differ a little).
+  static bool canBePast(int ms) => ms >= 0 && ms <= nowMs() + Duration.millisecondsPerDay;
 }
 
 /// A moment as this phone's clock shows it, 2026/12/14 09:05.
+///
+/// ★ Never throws: a list shows many of these, and one that fails takes the notes below it off the screen.
 String momentText(int ms) {
+  if (!TimeRules.onCalendar(ms)) return '時間不明';
   final t = DateTime.fromMillisecondsSinceEpoch(ms).toLocal();
   String two(int v) => v.toString().padLeft(2, '0');
   return '${t.year}/${two(t.month)}/${two(t.day)} ${two(t.hour)}:${two(t.minute)}';

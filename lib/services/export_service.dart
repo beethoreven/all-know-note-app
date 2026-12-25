@@ -656,10 +656,13 @@ class ExportService {
     final def = await store.defaultNotebook();
     var added = 0, updated = 0, kept = 0, missing = 0;
     for (final m in (data['notes']! as List).whereType<Map>()) {
-      final id = m['id'], body = m['body'], updatedAt = m['updated_at'];
-      if (id is! String || !MediaFile.isId(id) || body is! String || updatedAt is! int) continue;
+      final id = m['id'], body = m['body'], stated = m['updated_at'];
+      if (id is! String || !MediaFile.isId(id) || body is! String || stated is! int) continue;
+      // Anybody may have written the file: a time that can't be right becomes now, and doesn't make a note
+      // newer than the one that is here.
+      final updatedAt = TimeRules.canBePast(stated) ? stated : null;
       Future<NoteRow?> current() => (db.select(db.notes)..where((t) => t.id.equals(id))).getSingleOrNull();
-      bool newerHere(NoteRow? had) => had != null && !had.deleted && had.updatedAt >= updatedAt;
+      bool newerHere(NoteRow? had) => had != null && !had.deleted && had.updatedAt >= (updatedAt ?? 0);
       if (newerHere(await current())) {
         kept++;
         continue;
@@ -680,12 +683,15 @@ class ExportService {
         id: Value(id),
         notebookId: Value(books[m['notebook']] ?? def),
         title: Value(m['title'] is String ? m['title'] as String : ''),
-        createdAt: Value(m['created_at'] is int ? m['created_at'] as int : updatedAt),
-        updatedAt: Value(updatedAt),
+        createdAt: Value(switch (m['created_at']) {
+          final int at when TimeRules.canBePast(at) => at,
+          _ => updatedAt ?? now,
+        }),
+        updatedAt: Value(updatedAt ?? now),
         contentRev: Value(Store.newId()),
         starred: Value(m['starred'] == true),
         tags: Value(jsonEncode(m['tags'] is List ? (m['tags'] as List).whereType<String>().toList() : const [])),
-        remindAt: Value(m['remind_at'] is int ? m['remind_at'] as int : null),
+        remindAt: Value(switch (m['remind_at']) { final int at when TimeRules.onCalendar(at) => at, _ => null }),
         trashedAt: const Value(null),
         deleted: const Value(false),
         metaAt: Value(now),
@@ -746,7 +752,10 @@ class ExportService {
                   name: name,
                   starred: m['starred'] == true,
                   deleted: false,
-                  createdAt: m['created_at'] is int ? m['created_at'] as int : changedAt,
+                  createdAt: switch (m['created_at']) {
+                    final int at when TimeRules.canBePast(at) => at,
+                    _ => TimeRules.nowMs(),
+                  },
                   changedAt: TimeRules.nowMs(),
                   rev: Store.newId(),
                   cloudRev: had?.cloudRev));

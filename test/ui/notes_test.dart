@@ -214,6 +214,26 @@ void main() {
     expect((await onlyNote(tester, store)).updatedAt, at.millisecondsSinceEpoch);
   });
 
+  appTest('a note with a time that no calendar has leaves the list as it is, and can be deleted', (tester) async {
+    await pumpApp(tester, before: (s) async {
+      for (final title in ['一', '二', '怪時間']) {
+        await addNote(s, title);
+      }
+      // As an import by an earlier version could leave it.
+      await s.db.customUpdate("UPDATE notes SET updated_at = 9000000000000000 WHERE title = '怪時間'", updates: {s.db.notes});
+    });
+    for (final title in ['一', '二', '怪時間']) {
+      expect(find.text(title).hitTestable(), findsOneWidget);
+    }
+    expect(find.textContaining('時間不明'), findsOneWidget);
+    await tester.longPress(find.text('怪時間'));
+    await settle(tester);
+    await tap(tester, find.byTooltip('刪除'));
+    await typeToDelete(tester, '刪除筆記');
+    expect(find.text('怪時間'), findsNothing);
+    expect(find.text('一'), findsOneWidget);
+  });
+
   group('reminders', () {
     appTest('set on a note: the phone is asked to show it, the list marks it, and it can be taken away', (tester) async {
       notifications.granted = false;

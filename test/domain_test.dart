@@ -69,6 +69,13 @@ void main() {
 
   test('a length reads as minutes and seconds', () => expect(clockText(65000), '1:05'));
 
+  test('a number that is no moment reads as an unknown time instead of throwing', () {
+    for (final ms in [9000000000000000, 0x7fffffffffffffff, 253402300800000, -1]) {
+      expect(momentText(ms), '時間不明');
+    }
+    expect(momentText(0), isNot('時間不明'));
+  });
+
   group('trim window', () {
     const minute = 60000;
 
