@@ -20,7 +20,7 @@
 ### 系統架構
 
 ```
-all-know-note/                   ← meta repo，本身不部署；規格在 docs/SPEC.md
+all-know-note/                   ← meta repo，本身不部署；規格在 spec/SPEC.md
 ├── all-know-note-app/           ← 本 repo，Flutter Android App
 ├── all-know-note-web/           ← 網站與管理後台（GitHub Pages）
 └── router-backend/              ← 共用後端（Render），全知筆記的 API 在 /all-know-note
@@ -139,7 +139,7 @@ Notes with pictures, moving GIFs and videos, organised with notebooks, stars and
 ### Architecture
 
 ```
-all-know-note/                   ← meta repo, not deployed; the spec is docs/SPEC.md
+all-know-note/                   ← meta repo, not deployed; the spec is spec/SPEC.md
 ├── all-know-note-app/           ← this repo, the Flutter Android app
 ├── all-know-note-web/           ← website and admin console (GitHub Pages)
 └── router-backend/              ← shared backend (Render); this app's API is under /all-know-note
