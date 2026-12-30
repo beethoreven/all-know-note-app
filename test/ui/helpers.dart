@@ -12,6 +12,7 @@ import 'package:all_know_note/services/api_client.dart';
 import 'package:all_know_note/services/auth_service.dart';
 import 'package:all_know_note/services/diagnostics.dart';
 import 'package:all_know_note/services/housekeeping.dart';
+import 'package:all_know_note/services/photo_album.dart';
 import 'package:all_know_note/services/reminder_service.dart';
 import 'package:all_know_note/services/sync_engine.dart';
 import 'package:all_know_note/state/providers.dart';
@@ -205,6 +206,19 @@ Future<void> settle(WidgetTester tester) async {
   }
 }
 
+/// What 「存到手機相簿」 hands to the phone from here on; it answers with [code] when given (a failure).
+List<Map<Object?, Object?>> albumOf(WidgetTester tester, {String? code}) {
+  const channel = MethodChannel('tw.com.tutorarthur.allknownote/album');
+  final given = <Map<Object?, Object?>>[];
+  tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+    given.add(call.arguments as Map);
+    if (code != null) throw PlatformException(code: code);
+    return null;
+  });
+  addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, null));
+  return given;
+}
+
 /// Files looked up by [find] instead of on the phone and in the cloud.
 class FilesFrom {
   FilesFrom(this.find, {this.have, this.why});
@@ -225,7 +239,8 @@ class FilesFrom {
             progress: real.progress,
             whyNot: (f) => (why ?? Fetched.unreachable).why,
             playing: real.playing,
-            keepScreenOn: real.keepScreenOn);
+            keepScreenOn: real.keepScreenOn,
+            copyToAlbum: (f) => const PhotoAlbum().save(() => find(f), ext: f.ext, mime: f.mime));
       });
 }
 

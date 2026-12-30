@@ -188,7 +188,8 @@ class _ImageEmbedBuilder extends _NoteEmbedBuilder {
         onTap: (shown) => shown == null && ref.original == null
             ? null
             : Navigator.of(context, rootNavigator: true).push(MaterialPageRoute<void>(
-                fullscreenDialog: true, builder: (_) => PicturePage(image: ref, media: media, shown: shown))),
+                fullscreenDialog: true,
+                builder: (_) => PicturePage(image: ref, media: media, shown: shown, savable: embedContext.readOnly))),
       ),
     );
   }
@@ -208,7 +209,7 @@ class _AnimationEmbedBuilder extends _NoteEmbedBuilder {
     final ref = AnimationRef.tryParse(embedContext.node.value.data as String);
     if (ref == null) return const _Unknown();
     return _NoteEmbedBuilder.sized(context, ref.width, ref.height,
-        NoteAnimation(key: ValueKey(ref.id), ref: ref, media: media, scroll: scroll));
+        NoteAnimation(key: ValueKey(ref.id), ref: ref, media: media, scroll: scroll, savable: embedContext.readOnly));
   }
 }
 
@@ -239,7 +240,8 @@ class _VideoEmbedBuilder extends _NoteEmbedBuilder {
             media: media,
             // Whatever the cover shows (the picture, or that it needs the network), a tap plays.
             onTap: (_) => Navigator.of(context, rootNavigator: true).push(MaterialPageRoute<void>(
-                fullscreenDialog: true, builder: (_) => VideoPlayerPage(file: ref.file, media: media))),
+                fullscreenDialog: true,
+                builder: (_) => VideoPlayerPage(file: ref.file, media: media, savable: embedContext.readOnly))),
           ),
           playMark(),
           cornerMark(clockText(ref.durationMs)),

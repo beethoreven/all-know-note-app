@@ -40,6 +40,10 @@ App 只在三件事上用到後端：每天的檢查（強制更新、公告、�
 
 每天第一次同步成功後，App 拿雲端的檔案跟全部筆記比對。沒有筆記用到、而且超過 7 天的丟進雲端硬碟的垃圾桶，不直接永久刪除；還用到卻在垃圾桶的會還原。只要有一則筆記沒抓到或看不懂，當天就不比對。
 
+### 存到手機相簿
+
+檢視筆記時點開的圖片、GIF 與影片，可以複製一份到相簿的「全知筆記」。檔案一個位元組都不改；有原檔的存原檔。Android 10 起把檔案加進相簿不用權限，所以由 `AlbumChannel.kt` 直接寫進系統的媒體庫，不用套件。複製出去的那一份跟 App 分開，App 不會刪它。
+
 ### 匯出檔整份加密
 
 匯出可以選全部或單獨一本，都是一個 `.akn` 檔，用 AES-256-GCM 分段加密；金鑰在使用者雲端硬碟裡只有 App 能讀取的區域，所以只有同一個 Google 帳號能匯入。匯入另外接受內容相同、沒加密的 zip，用來從其他 App 搬筆記。格式的樣本是 `test/fixtures/export_v1.json`，測試確認匯出的內容跟它一致。
@@ -52,7 +56,7 @@ App 只在三件事上用到後端：每天的檢查（強制更新、公告、�
 | `lib/data` | 手機上的資料庫（drift／SQLite）與檔案 |
 | `lib/services` | 登入、雲端同步、匯出匯入、圖片與影片、提醒、暫存清理 |
 | `lib/state`、`lib/ui` | 狀態與畫面 |
-| `android/app/src/main/kotlin` | 系統功能：影片壓縮、筆畫排序、除錯資料 |
+| `android/app/src/main/kotlin` | 系統功能：影片壓縮、存到相簿、筆畫排序、除錯資料 |
 | `assets` | 內建字型、使用者條款與隱私權政策、圖示原圖 |
 | `tool/icon` | 產生 App 圖示的程式 |
 
@@ -159,6 +163,10 @@ The content and the properties of a note each carry a random version id, and the
 
 After the first successful sync of a day the app compares the files in Drive with all notes. Files no note uses and that are older than 7 days go to Drive's trash, never straight to permanent deletion; files still used but in the trash are taken out. If a single note couldn't be fetched or read, nothing is compared that day.
 
+### Saving to the phone's album
+
+Pictures, GIFs and videos opened while viewing a note can be copied to the 全知筆記 album, byte for byte; where there is an original, the original. From Android 10 on, adding a file to the album needs no permission, so `AlbumChannel.kt` writes it to the system's media store itself, without a package. The copy is separate from the app, which never deletes it.
+
 ### Exports are encrypted as a whole
 
 An export holds everything or one notebook, always as one `.akn` file, encrypted in chunks with AES-256-GCM. The key is in the app-only area of the user's Drive, so only the same Google account can import it. Import also takes an unencrypted zip of the same content, for moving notes from other apps. `test/fixtures/export_v1.json` is the sample of the format that the tests hold exports to.
@@ -171,7 +179,7 @@ An export holds everything or one notebook, always as one `.akn` file, encrypted
 | `lib/data` | The phone's database (drift/SQLite) and files |
 | `lib/services` | Sign-in, sync, export and import, pictures and videos, reminders, clean-up |
 | `lib/state`, `lib/ui` | State and screens |
-| `android/app/src/main/kotlin` | System features: shrinking videos, sorting by stroke count, diagnostics |
+| `android/app/src/main/kotlin` | System features: shrinking videos, saving to the album, sorting by stroke count, diagnostics |
 | `assets` | Bundled font, terms and privacy policy, icon artwork |
 | `tool/icon` | The program that draws the app icon |
 

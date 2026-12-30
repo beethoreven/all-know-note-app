@@ -9,14 +9,18 @@ import '../../core/log.dart';
 import '../../core/time.dart';
 import '../../domain/note.dart';
 import 'media_source.dart';
+import 'save_to_album.dart';
 
 /// Plays one note video over the whole screen, with sound. The rest of the app is portrait only;
 /// this screen follows the phone when it is turned on its side, and goes back to portrait on leaving.
 class VideoPlayerPage extends StatefulWidget {
-  const VideoPlayerPage({super.key, required this.file, required this.media});
+  const VideoPlayerPage({super.key, required this.file, required this.media, this.savable = false});
 
   final MediaFile file;
   final MediaSource media;
+
+  /// It can be saved to the phone's album.
+  final bool savable;
 
   @override
   State<VideoPlayerPage> createState() => _VideoPlayerPageState();
@@ -140,6 +144,18 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
                 style: IconButton.styleFrom(backgroundColor: Colors.black45),
                 icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
               ),
+            ),
+          if (widget.savable && _controls && _stage == _Stage.ready)
+            Positioned(
+              top: 4,
+              right: 4,
+              child: SaveToAlbumButton(
+                  save: () => widget.media.saveToAlbum(widget.file),
+                  style: IconButton.styleFrom(
+                      backgroundColor: Colors.black45,
+                      foregroundColor: Colors.white,
+                      disabledBackgroundColor: Colors.black45,
+                      disabledForegroundColor: Colors.white38)),
             ),
         ]),
       ),

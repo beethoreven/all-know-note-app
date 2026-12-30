@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import '../../domain/note.dart';
 import '../theme.dart';
 import 'media_source.dart';
+import 'save_to_album.dart';
 
 /// One shrunk picture. When it's only in the cloud and can't be fetched now, a box of the same size says
 /// so; it stays in the text (moving with it) and appears once online.
@@ -128,10 +129,13 @@ Widget playMark() => Center(child: _mark(const Icon(Icons.play_arrow_rounded, co
 /// scrolled out of sight. When only the cloud has it, its cover shows until a tap downloads it; the same
 /// when the phone is set to remove animations.
 class NoteAnimation extends StatefulWidget {
-  const NoteAnimation({super.key, required this.ref, required this.media, required this.scroll});
+  const NoteAnimation({super.key, required this.ref, required this.media, required this.scroll, this.savable = false});
 
   final AnimationRef ref;
   final MediaSource media;
+
+  /// Full screen, it can be saved to the phone's album.
+  final bool savable;
 
   /// Scrolls the note.
   final ScrollController scroll;
@@ -220,7 +224,12 @@ class _NoteAnimationState extends State<NoteAnimation> {
             enabled: _inSight,
             child: GestureDetector(
               onTap: () => unawaited(Navigator.of(context, rootNavigator: true).push(MaterialPageRoute<void>(
-                  fullscreenDialog: true, builder: (_) => _FullScreen(title: 'GIF', child: Image.file(file))))),
+                  fullscreenDialog: true,
+                  builder: (_) => _FullScreen(
+                      title: 'GIF',
+                      save: widget.savable ? () => widget.media.saveToAlbum(widget.ref.file) : null,
+                      savable: widget.savable,
+                      child: Image.file(file))))),
               child: Image.file(file, fit: BoxFit.contain, gaplessPlayback: true, errorBuilder: (_, _, _) {
                 WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_lost(file)));
                 return cover;
@@ -248,13 +257,16 @@ class _NoteAnimationState extends State<NoteAnimation> {
 /// A picture over the whole screen, to be zoomed. With an original it starts with the shrunk one and
 /// changes over once the original is there.
 class PicturePage extends StatefulWidget {
-  const PicturePage({super.key, required this.image, required this.media, this.shown});
+  const PicturePage({super.key, required this.image, required this.media, this.shown, this.savable = false});
 
   final ImageRef image;
   final MediaSource media;
 
   /// What the note is showing it from.
   final File? shown;
+
+  /// It can be saved to the phone's album.
+  final bool savable;
 
   @override
   State<PicturePage> createState() => _PicturePageState();
@@ -292,6 +304,15 @@ class _PicturePageState extends State<PicturePage> {
     });
   }
 
+  /// Saves what is on the screen: the original, or the shrunk one where there is no original or it can't be had.
+  Future<String> _save() {
+    if (_original != null) return widget.media.saveToAlbum(_file!);
+    final shrunk = MediaFile(widget.image.id, MediaKind.image, 'jpg');
+    return widget.image.original == null
+        ? widget.media.saveToAlbum(shrunk)
+        : widget.media.saveToAlbum(shrunk, saved: '原圖現在拿不到，已把縮小的圖片存到手機相簿');
+  }
+
   /// At most this many pixels on the long side: all of a 50-megapixel photo would take 200 MB of memory,
   /// and text is readable long before.
   static const _longEdge = 4096;
@@ -302,6 +323,9 @@ class _PicturePageState extends State<PicturePage> {
     final landscape = image.width >= image.height;
     return _FullScreen(
       title: image.original == null ? '圖片' : '原圖',
+      savable: widget.savable,
+      // Not while the original is on its way: the shrunk one would be saved in its place.
+      save: _loading ? null : _save,
       bottom: _loading
           ? ValueListenableBuilder<double?>(
               valueListenable: widget.media.progress(image.original!.id),
@@ -331,11 +355,15 @@ class _PicturePageState extends State<PicturePage> {
 }
 
 class _FullScreen extends StatelessWidget {
-  const _FullScreen({required this.title, required this.child, this.bottom});
+  const _FullScreen({required this.title, required this.child, this.bottom, this.savable = false, this.save});
 
   final String title;
   final Widget child;
   final Widget? bottom;
+
+  /// Whether there is a 「存到手機相簿」; [save] is what it does (null: not yet).
+  final bool savable;
+  final Future<String> Function()? save;
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -344,7 +372,8 @@ class _FullScreen extends StatelessWidget {
             backgroundColor: Colors.black,
             foregroundColor: Colors.white,
             // The theme gives titles their own colour, which is dark in light mode.
-            title: Text(title, style: const TextStyle(color: Colors.white))),
+            title: Text(title, style: const TextStyle(color: Colors.white)),
+            actions: [if (savable) SaveToAlbumButton(save: save)]),
         body: Column(children: [
           Expanded(
             child: LayoutBuilder(

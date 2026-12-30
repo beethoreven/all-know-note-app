@@ -405,4 +405,93 @@ void main() {
       expect(asked, contains('g1'));
     });
   });
+
+  // 「存到手機相簿」: what the screen shows goes to the phone's album, while viewing.
+  group('saving to the phone\'s album', () {
+    final button = find.byTooltip('存到手機相簿');
+    bool enabled(WidgetTester tester) =>
+        tester.widget<IconButton>(find.ancestor(of: find.byIcon(Icons.save_alt_rounded), matching: find.byType(IconButton)).first).onPressed != null;
+    File shown(String name) => File('${dir.path}/$name')..writeAsBytesSync(FakeVideoPlatform.frameBytes);
+    Finder drawn() => find.byWidgetPredicate((w) => w is RawImage && w.image != null);
+
+    Future<void> open(WidgetTester tester, Object embed, Future<File?> Function(MediaFile f) find_, {bool here = false}) async {
+      await pumpApp(tester, before: (s) => addNote(s, '圖片筆記', body: bodyOf([embed])),
+          overrides: [FilesFrom(find_, have: here ? find_ : null).override]);
+      await tap(tester, '圖片筆記');
+    }
+
+    const small = ImageRef('i1', 1080, 608);
+    const whole = ImageRef('i1', 1080, 608, original: OriginalRef(id: 'o1', ext: 'png', bytes: 9));
+
+    appTest('a picture without an original: the picture itself', (tester) async {
+      final given = albumOf(tester);
+      await open(tester, {NoteBody.imageType: small.encode()}, (f) async => shown(f.name));
+      await tester.tap(drawn());
+      await settle(tester);
+      await tester.tap(button);
+      await settle(tester);
+      expect(given.single, containsPair('path', '${dir.path}/i1.jpg'));
+      expect(given.single, containsPair('mime', 'image/jpeg'));
+      expect(find.text('已存到手機相簿'), findsOneWidget);
+    });
+
+    appTest('with an original: the original, and not before it is there', (tester) async {
+      final given = albumOf(tester), coming = Completer<File?>();
+      await open(tester, {NoteBody.imageType: whole.encode()}, (f) async => f.id == 'o1' ? coming.future : shown(f.name));
+      await tester.tap(drawn());
+      await settle(tester);
+      expect(enabled(tester), isFalse);
+      coming.complete(shown('o1.png'));
+      await settle(tester);
+      await tester.tap(button);
+      await settle(tester);
+      expect(given.single, containsPair('path', '${dir.path}/o1.png'));
+      expect(given.single, containsPair('mime', 'image/png'));
+    });
+
+    appTest('an original that can\'t be had: the shrunk one, and it says so', (tester) async {
+      final given = albumOf(tester);
+      await open(tester, {NoteBody.imageType: whole.encode()}, (f) async => f.id == 'o1' ? null : shown(f.name));
+      await tester.tap(drawn());
+      await settle(tester);
+      await tester.tap(button);
+      await settle(tester);
+      expect(given.single, containsPair('path', '${dir.path}/i1.jpg'));
+      expect(find.text('原圖現在拿不到，已把縮小的圖片存到手機相簿'), findsOneWidget);
+    });
+
+    appTest('a GIF, and a phone that is full', (tester) async {
+      final given = albumOf(tester, code: 'no_room');
+      const gif = AnimationRef(id: 'g1', ext: 'gif', coverId: 'c1', width: 480, height: 360, bytes: 9);
+      await open(tester, {NoteBody.animationType: gif.encode()}, (f) async => shown('any.png'), here: true);
+      await tester.tap(drawn());
+      await settle(tester);
+      await tester.tap(button);
+      await settle(tester);
+      expect(given.single, containsPair('mime', 'image/gif'));
+      expect(find.text('手機的空間不足，沒有存到相簿'), findsOneWidget);
+    });
+
+    appTest('a video', (tester) async {
+      VideoPlayerPlatform.instance = FakeVideoPlayerPlatform();
+      final given = albumOf(tester);
+      const video = VideoRef(id: 'v1', coverId: 'c1', width: 1080, height: 608, durationMs: 4000, bytes: 3);
+      await open(tester, {NoteBody.videoType: video.encode()}, (f) async => shown(f.name));
+      await tester.tap(find.byIcon(Icons.play_arrow_rounded), warnIfMissed: false);
+      await settle(tester);
+      await tester.tap(button);
+      await settle(tester);
+      expect(given.single, containsPair('path', '${dir.path}/v1.mp4'));
+      expect(given.single, containsPair('mime', 'video/mp4'));
+    });
+
+    appTest('not while editing', (tester) async {
+      await open(tester, {NoteBody.imageType: small.encode()}, (f) async => shown(f.name));
+      await tap(tester, '編輯');
+      await tester.tap(drawn());
+      await settle(tester);
+      expect(find.widgetWithText(AppBar, '圖片'), findsOneWidget);
+      expect(button, findsNothing);
+    });
+  });
 }

@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/note.dart';
+import '../../services/photo_album.dart';
 import '../../services/sync_engine.dart';
 import '../../state/providers.dart';
 
@@ -18,14 +19,16 @@ class MediaSource {
       required this.progress,
       required this.whyNot,
       required this.playing,
-      required this.keepScreenOn});
+      required this.keepScreenOn,
+      required this.copyToAlbum});
 
   MediaSource.of(SyncEngine sync, {required this.keepScreenOn})
       : resolve = sync.resolve,
         onPhone = sync.onPhone,
         progress = sync.progress,
         whyNot = ((f) => (sync.notHad[f.id] ?? Fetched.unreachable).why),
-        playing = ((id, on) => on ? sync.playing.add(id) : sync.playing.remove(id));
+        playing = ((id, on) => on ? sync.playing.add(id) : sync.playing.remove(id)),
+        copyToAlbum = ((f) => const PhotoAlbum().save(() => sync.resolve(f), ext: f.ext, mime: f.mime));
 
   /// The file: on the phone, cached, or downloaded from the cloud. null when it can't be had ([whyNot]).
   final Future<File?> Function(MediaFile f) resolve;
@@ -45,4 +48,15 @@ class MediaSource {
 
   /// Keeps the screen from switching itself off while a video plays.
   final Future<void> Function(bool on) keepScreenOn;
+
+  /// Puts a copy of the file into the phone's photo album.
+  final Future<AlbumSave> Function(MediaFile f) copyToAlbum;
+
+  /// The same, and what to tell the user about it ([saved]: when it went well).
+  Future<String> saveToAlbum(MediaFile f, {String saved = '已存到手機相簿'}) async => switch (await copyToAlbum(f)) {
+        AlbumSave.saved => saved,
+        AlbumSave.notHad => whyNot(f),
+        AlbumSave.noRoom => '手機的空間不足，沒有存到相簿',
+        AlbumSave.failed => '沒有存到相簿，請再試一次',
+      };
 }
