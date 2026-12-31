@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:all_know_note/data/database.dart';
@@ -11,86 +10,15 @@ import 'package:drift/drift.dart' show driftRuntimeOptions;
 import 'package:drift/native.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:image_picker/image_picker.dart';
 
-/// The system picker, handing over the file at [path].
-class _Picker extends Fake implements ImagePicker {
-  _Picker(this.path);
-
-  final String path;
-
-  @override
-  Future<XFile?> pickImage({
-    required ImageSource source,
-    double? maxWidth,
-    double? maxHeight,
-    int? imageQuality,
-    CameraDevice preferredCameraDevice = CameraDevice.rear,
-    bool requestFullMetadata = true,
-  }) async => XFile(path);
-}
-
-/// Shrinking without a phone: a real picture of the size asked for comes back, or it fails.
-class _Compress extends Fake implements FlutterImageCompressPlatform {
-  bool fail = false;
-  final samples = <int>[];
-
-  @override
-  Future<Uint8List?> compressWithFile(
-    String path, {
-    int minWidth = 1920,
-    int minHeight = 1080,
-    int inSampleSize = 1,
-    int quality = 95,
-    int rotate = 0,
-    bool autoCorrectionAngle = true,
-    CompressFormat format = CompressFormat.jpeg,
-    bool keepExif = false,
-    int numberOfRetries = 5,
-  }) async {
-    if (fail) throw StateError('cannot shrink');
-    samples.add(inSampleSize);
-    return File(path).readAsBytes();
-  }
-
-  @override
-  Future<Uint8List> compressWithList(
-    Uint8List image, {
-    int minWidth = 1920,
-    int minHeight = 1080,
-    int quality = 95,
-    int rotate = 0,
-    int inSampleSize = 1,
-    bool autoCorrectionAngle = true,
-    CompressFormat format = CompressFormat.jpeg,
-    bool keepExif = false,
-  }) async {
-    if (fail) throw StateError('cannot shrink');
-    return _png(minWidth, minHeight);
-  }
-}
-
-Future<Uint8List> _png(int width, int height) async {
-  final image = await createTestImage(width: width, height: height, cache: false);
-  return (await image.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
-}
-
-/// A GIF of [frames] frames of 2×2.
-Uint8List gif(int frames) => Uint8List.fromList([
-      ...'GIF89a'.codeUnits, 2, 0, 2, 0, 0x80, 0, 0, 0xFF, 0, 0, 0, 0, 0xFF, //
-      for (var i = 0; i < frames; i++) ...[
-        0x21, 0xF9, 4, 0, 10, 0, 0, 0, //
-        0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0, 2, 2, 0x84, 0x51, 0,
-      ],
-      0x3B,
-    ]);
+import 'fake_pictures.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
   late Directory dir, cache;
   late Store store;
-  late _Compress compress;
+  late FakeCompress compress;
   late FlutterImageCompressPlatform phone;
   const screen = ui.Size(1080, 2400);
 
@@ -100,7 +28,7 @@ void main() {
     store = Store(AppDb(NativeDatabase.memory()),
         filesDir: Directory('${dir.path}/files'), cacheDir: Directory('${dir.path}/media'));
     phone = FlutterImageCompressPlatform.instance;
-    FlutterImageCompressPlatform.instance = compress = _Compress();
+    FlutterImageCompressPlatform.instance = compress = FakeCompress();
   });
 
   tearDown(() async {
@@ -116,7 +44,7 @@ void main() {
     ..writeAsBytesSync(bytes);
 
   ImageService serviceFor(File copy) =>
-      ImageService(store, picker: _Picker(copy.path), leftovers: CacheLeftovers(() async => cache));
+      ImageService(store, picker: FakePicker([copy.path]), leftovers: CacheLeftovers(() async => cache));
 
   List<String> stored() {
     final d = Directory('${dir.path}/files');
@@ -126,8 +54,8 @@ void main() {
   }
 
   test('the small version: one file, and the picker\'s copy of the original doesn\'t stay', () async {
-    final images = serviceFor(pickedCopy(await _png(40, 30)));
-    final picked = (await images.pick())!;
+    final images = serviceFor(pickedCopy(await pngOf(40, 30)));
+    final picked = (await images.pick()).pictures.single;
     expect((picked.ext, picked.moving, picked.canKeepOriginal), ('png', false, true));
     final ref = await images.add(picked, screen);
     await images.discard(picked);
@@ -137,9 +65,9 @@ void main() {
   });
 
   test('the full version: the original next to it, byte for byte', () async {
-    final bytes = await _png(3000, 4000);
+    final bytes = await pngOf(3000, 4000);
     final images = serviceFor(pickedCopy(bytes));
-    final ref = await images.add((await images.pick())!, screen, full: true);
+    final ref = await images.add((await images.pick()).pictures.single, screen, full: true);
     expect((ref.width, ref.height), (600, 800));
     expect((ref.original!.ext, ref.original!.bytes), ('png', bytes.length));
     expect(stored(), ['images/${ref.id}.jpg', 'originals/${ref.original!.id}.png']);
@@ -150,14 +78,14 @@ void main() {
   });
 
   test('a very large photo is not read at its full size', () async {
-    final images = serviceFor(pickedCopy(await _png(6000, 5000)));
-    await images.add((await images.pick())!, screen);
+    final images = serviceFor(pickedCopy(await pngOf(6000, 5000)));
+    await images.add((await images.pick()).pictures.single, screen);
     expect(compress.samples, [2]);
   });
 
   test('a GIF that moves is told apart by its content, kept as it is, with its first frame as cover', () async {
     final images = serviceFor(pickedCopy(gif(3)));
-    final picked = (await images.pick())!;
+    final picked = (await images.pick()).pictures.single;
     expect((picked.ext, picked.moving), ('gif', true));
     final ref = await images.addAnimation(picked, screen);
     expect((ref.width, ref.height, ref.bytes), (2, 2, gif(3).length));
@@ -166,13 +94,13 @@ void main() {
   });
 
   test('a GIF of one frame is a picture like any other, but has no original to keep', () async {
-    final picked = (await serviceFor(pickedCopy(gif(1))).pick())!;
+    final picked = (await serviceFor(pickedCopy(gif(1))).pick()).pictures.single;
     expect((picked.moving, picked.canKeepOriginal), (false, false));
   });
 
   test('what can\'t be shrunk isn\'t stored', () async {
-    final images = serviceFor(pickedCopy(await _png(40, 30)));
-    final picked = (await images.pick())!;
+    final images = serviceFor(pickedCopy(await pngOf(40, 30)));
+    final picked = (await images.pick()).pictures.single;
     compress.fail = true;
     await expectLater(images.add(picked, screen, full: true), throwsStateError);
     expect(stored(), isEmpty);
@@ -180,13 +108,49 @@ void main() {
   });
 
   test('when the original can\'t be copied, the small one doesn\'t stay either', () async {
-    final copy = pickedCopy(await _png(40, 30));
+    final copy = pickedCopy(await pngOf(40, 30));
     final images = serviceFor(copy);
-    final picked = (await images.pick())!;
+    final picked = (await images.pick()).pictures.single;
     File('${dir.path}/files/originals').createSync(recursive: true); // No folder can be made there.
     await expectLater(images.add(picked, screen, full: true), throwsA(isA<FileSystemException>()));
     expect(stored(), ['originals']);
     expect(await store.mediaRows(), isEmpty);
+  });
+
+  /// Several, each in a folder of its own.
+  List<String> copies(List<List<int>> files) => [
+        for (final (i, bytes) in files.indexed)
+          (File('${cache.path}/3f2b8c1e-9a4d-4c7b-8e21-0d5f6a7b8c${10 + i}/IMG.jpg')
+                ..createSync(recursive: true)
+                ..writeAsBytesSync(bytes))
+              .path,
+      ];
+
+  test('several at once: in the order chosen, one that fails doesn\'t stop the others, no copy stays', () async {
+    final picker = FakePicker(copies([await pngOf(40, 30), 'not a picture'.codeUnits, gif(3), await pngOf(20, 30)]));
+    final images = ImageService(store, picker: picker, leftovers: CacheLeftovers(() async => cache));
+    final picked = await images.pick();
+    expect((picker.limit, picked.pictures.length, picked.over), (10, 4, 0));
+    final done = <int>[];
+    final result = await images.addAll(picked.pictures, screen, full: true, onDone: done.add);
+    expect([for (final a in result.added) a.type], [NoteBody.imageType, NoteBody.animationType, NoteBody.imageType]);
+    final first = ImageRef.tryParse(result.added.first.data)!, last = ImageRef.tryParse(result.added.last.data)!;
+    expect((first.width, first.original?.ext, last.width, last.original?.ext), (40, 'png', 20, 'png'));
+    expect(done, [1, 2, 3, 4]);
+    expect(ImageProblem.summary(added: 3, problems: result.problems), '有 1 張沒有加入，請再試一次');
+    for (final p in picked.pictures) {
+      await images.discard(p);
+    }
+    expect(cache.listSync(), isEmpty);
+  });
+
+  test('a picker that hands over more than ten: the first ten are taken, and the user is told', () async {
+    final png = await pngOf(4, 3);
+    final paths = copies([for (var i = 0; i < 12; i++) png]);
+    final picked = await ImageService(store, picker: FakePicker(paths), leftovers: CacheLeftovers(() async => cache)).pick();
+    expect([for (final p in picked.pictures) p.file.path], paths.take(10));
+    expect(cache.listSync(), hasLength(10), reason: 'the copies of the other two are gone');
+    expect(ImageProblem.summary(added: 10, problems: const [], over: picked.over), '一次最多加入 10 張，多選的 2 張沒有加入');
   });
 
   test('file types are told by content', () {

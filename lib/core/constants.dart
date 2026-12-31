@@ -14,6 +14,9 @@ abstract final class Limits {
 
   static const searchMaxChars = 50;
 
+  /// Pictures added in one go. A note itself takes any number.
+  static const picturesAtOnce = 10;
+
   /// The largest files a note takes: a moving picture is held in memory while it plays.
   static const animationMaxBytes = 50 * 1024 * 1024;
   static const originalMaxBytes = 100 * 1024 * 1024;

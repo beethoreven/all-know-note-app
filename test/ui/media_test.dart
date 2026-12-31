@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:all_know_note/app.dart';
 import 'package:all_know_note/data/store.dart';
 import 'package:all_know_note/domain/note.dart';
+import 'package:all_know_note/services/cache_leftovers.dart';
+import 'package:all_know_note/services/image_service.dart';
 import 'package:all_know_note/services/sync_engine.dart';
 import 'package:all_know_note/services/video_service.dart';
 import 'package:all_know_note/state/providers.dart';
@@ -13,6 +16,7 @@ import 'package:all_know_note/ui/editor/video_trim_page.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:flutter_quill/flutter_quill.dart' show QuillEditor;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
@@ -20,11 +24,60 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
 import '../fake_video_player.dart';
+import '../services/fake_pictures.dart';
 import '../services/fake_video.dart';
 import 'helpers.dart';
 
 void main() {
   setUpUi();
+
+  appTest('several pictures at once: asked once how to keep them, put where the cursor is in the order chosen', (tester) async {
+    final phone = FlutterImageCompressPlatform.instance;
+    FlutterImageCompressPlatform.instance = FakeCompress();
+    addTearDown(() => FlutterImageCompressPlatform.instance = phone);
+    final cache = Directory('${dir.path}/picker');
+    final paths = (await tester.runAsync(() async => [
+          for (final width in [40, 50, 60])
+            (File('${cache.path}/3f2b8c1e-9a4d-4c7b-8e21-0d5f6a7b8c$width/IMG.png')
+                  ..createSync(recursive: true)
+                  ..writeAsBytesSync(await pngOf(width, 30)))
+                .path,
+        ]))!;
+    final store = await pumpApp(tester, overrides: [
+      imageServiceProvider.overrideWith((ref) => ImageService(ref.watch(storeProvider),
+          picker: FakePicker(paths), leftovers: CacheLeftovers(() async => cache))),
+    ]);
+    await tap(tester, find.byTooltip('新增筆記'));
+    final body = tester.widget<QuillEditor>(find.byType(QuillEditor)).controller;
+    body.replaceText(0, 0, '前XX後', const TextSelection(baseOffset: 1, extentOffset: 3));
+    await tester.pump();
+    final button = find.byIcon(Icons.image_outlined);
+    await tester.scrollUntilVisible(button, 120,
+        scrollable: find.descendant(of: find.byType(NoteToolbar), matching: find.byType(Scrollable)));
+    await tester.ensureVisible(button);
+    await tester.pump();
+    await tap(tester, button);
+    expect(find.textContaining('完整圖片（原檔共 '), findsOneWidget);
+    await tap(tester, '壓縮圖片');
+    // Three pictures take more turns than settle waits for, and a bar that stands still schedules no frame.
+    bool busy() => tester.widget<FilledButton>(find.widgetWithText(FilledButton, '儲存')).onPressed == null;
+    for (var i = 0; i < 20 && busy(); i++) {
+      await settle(tester);
+    }
+    expect(busy(), isFalse);
+    expect(find.text('正在加入圖片'), findsNothing, reason: 'the dialog closes when the work is done');
+    await tap(tester, '儲存');
+
+    final ops = jsonDecode((await onlyNote(tester, store)).body) as List;
+    final inserted = [for (final op in ops) (op as Map)['insert']];
+    expect((inserted.first, inserted.last), ('前', '後\n'), reason: 'they replace what was selected, and nothing else');
+    expect([
+      for (final f in NoteBody.media((await onlyNote(tester, store)).body)) f.kind,
+    ], [MediaKind.image, MediaKind.image, MediaKind.image]);
+    final widths = RegExp(r'"w\D+(\d+)').allMatches((await onlyNote(tester, store)).body.replaceAll(r'\', '')).map((m) => m[1]);
+    expect(widths, ['40', '50', '60']);
+    expect(cache.listSync(), isEmpty);
+  });
 
   group('videos', () {
     late FakeVideoPlatform phone;

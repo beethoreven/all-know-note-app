@@ -27,6 +27,7 @@ import '../widgets/common.dart';
 import '../widgets/type_to_confirm.dart';
 import 'body_editor.dart';
 import 'media_source.dart';
+import 'picture_progress.dart';
 import 'toolbar.dart';
 import 'video_progress.dart';
 import 'video_trim_page.dart';
@@ -526,38 +527,54 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
     }
   }
 
-  Future<void> _addImage() async {
+  /// Adds pictures from the photo library where the cursor is, in the order they were chosen.
+  Future<void> _addImages() async {
     final body = _body;
     if (body == null || _busy) return;
     final screen = _screen, at = body.selection;
     final images = ref.read(imageServiceProvider);
     setState(() => _busy = true);
-    PickedPicture? picked;
+    var picked = const PickedPictures([]);
     try {
       picked = await images.pick();
-      if (picked == null || !mounted) return;
-      if (picked.moving) {
-        final ref = await images.addAnimation(picked, screen);
-        if (mounted) _insert(at, NoteBody.animationType, ref.encode());
-        return;
+      if (!mounted) return;
+      var problems = picked.problems, added = 0;
+      if (picked.pictures.isNotEmpty) {
+        final still = [for (final p in picked.pictures) if (!p.moving) p];
+        final full = still.isEmpty ? false : await _askFull(still);
+        if (full == null || !mounted) return;
+        final result = await runWithPictureProgress(context,
+            total: picked.pictures.length,
+            work: (onDone) => images.addAll(picked.pictures, screen, full: full, onDone: onDone));
+        if (result == null || !mounted) return;
+        var to = at;
+        for (final picture in result.added) {
+          _insert(to, picture.type, picture.data);
+          to = body.selection;
+        }
+        added = result.added.length;
+        problems = [...problems, ...result.problems];
       }
-      final full = await _askFull(picked);
-      if (full == null || !mounted) return;
-      final ref = await images.add(picked, screen, full: full);
-      if (mounted) _insert(at, NoteBody.imageType, ref.encode());
-    } on ImageProblem catch (e) {
-      if (mounted) toast(context, e.message, duration: const Duration(seconds: 4));
+      final text = ImageProblem.summary(added: added, problems: problems, over: picked.over);
+      if (text != null) toast(context, text, duration: const Duration(seconds: 4));
     } catch (e, st) {
       AppLog.error('image.add_failed', e, st);
-      if (mounted) toast(context, '加入圖片沒有成功，請再試一次');
+      if (mounted) toast(context, ImageProblem.unknown.message);
     } finally {
-      if (picked != null) await images.discard(picked);
+      for (final p in picked.pictures) {
+        await images.discard(p);
+      }
       if (mounted) setState(() => _busy = false);
     }
   }
 
-  /// 壓縮圖片 or 完整圖片? null when backed out.
-  Future<bool?> _askFull(PickedPicture p) {
+  /// 壓縮圖片 or 完整圖片, once for all of [pictures]? null when backed out.
+  Future<bool?> _askFull(List<PickedPicture> pictures) {
+    final keep = [for (final p in pictures) if (p.canKeepOriginal) p];
+    final size = sizeText(keep.isEmpty
+        ? pictures.fold(0, (sum, p) => sum + p.bytes)
+        : keep.fold(0, (sum, p) => sum + p.bytes));
+    final cannot = pictures.length - keep.length;
     return showModalBottomSheet<bool>(
       context: context,
       showDragHandle: true,
@@ -570,10 +587,13 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
             onTap: () => Navigator.pop(ctx, false),
           ),
           ListTile(
-            enabled: p.canKeepOriginal,
+            enabled: keep.isNotEmpty,
             leading: const Icon(Icons.photo_size_select_large_rounded),
-            title: Text('完整圖片（原檔 ${sizeText(p.bytes)}）'),
-            subtitle: Text(p.canKeepOriginal ? '筆記裡顯示縮小的，點開看原檔。原檔會保留拍攝地點等資訊' : '這個格式或大小不能保留原檔'),
+            title: Text(pictures.length == 1 ? '完整圖片（原檔 $size）' : '完整圖片（原檔共 $size）'),
+            subtitle: Text(keep.isEmpty
+                ? '這個格式或大小不能保留原檔'
+                : '筆記裡顯示縮小的，點開看原檔。原檔會保留拍攝地點等資訊'
+                    '${cannot == 0 ? '' : '。其中 $cannot 張的格式或大小不能保留原檔，會用壓縮圖片加入'}'),
             onTap: () => Navigator.pop(ctx, true),
           ),
         ]),
@@ -650,7 +670,7 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
                   if (_editing)
                     NoteToolbar(
                         controller: body,
-                        onAddImage: _addImage,
+                        onAddImage: _addImages,
                         onAddVideo: _addVideo,
                         onAddDivider: _addDivider,
                         onLink: _addLink,

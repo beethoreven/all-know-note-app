@@ -29,9 +29,37 @@ class PickedPicture {
   bool get canKeepOriginal => ext != null && MediaKind.original.types.containsKey(ext) && bytes <= Limits.originalMaxBytes;
 }
 
+/// What came back from the photo library.
+class PickedPictures {
+  const PickedPictures(this.pictures, {this.problems = const [], this.over = 0});
+
+  /// In the order they were chosen.
+  final List<PickedPicture> pictures;
+
+  /// One for each that can't be added.
+  final List<ImageProblem> problems;
+
+  /// How many were chosen beyond [Limits.picturesAtOnce]; these are left out.
+  final int over;
+}
+
 /// Why a picture wasn't added; the message is for the user.
 class ImageProblem implements Exception {
   const ImageProblem(this.message);
+
+  /// Something went wrong that the user can't do anything about (the log has it).
+  static const unknown = ImageProblem('加入圖片沒有成功，請再試一次');
+
+  /// What to tell the user after adding pictures; null when every one of them was added.
+  static String? summary({required int added, required List<ImageProblem> problems, int over = 0}) {
+    if (added == 0 && over == 0 && problems.length == 1) return problems.single.message;
+    final why = {for (final p in problems) if (!identical(p, unknown)) p.message};
+    final parts = [
+      if (over > 0) '一次最多加入 ${Limits.picturesAtOnce} 張，多選的 $over 張沒有加入',
+      if (problems.isNotEmpty) '有 ${problems.length} 張沒有加入${why.isEmpty ? '，請再試一次' : '：${why.join('、')}'}',
+    ];
+    return parts.isEmpty ? null : parts.join('。');
+  }
 
   final String message;
 
@@ -59,17 +87,31 @@ class ImageService {
 
   static const quality = 85;
 
-  /// Lets the user pick one. null when they back out. Hand it to [discard] when done with it.
-  Future<PickedPicture?> pick() async {
-    final picked = await _picker.pickImage(source: ImageSource.gallery, requestFullMetadata: false);
-    if (picked == null) return null;
-    final file = File(picked.path);
-    try {
-      return await look(file);
-    } catch (_) {
-      await _leftovers.removePicked(picked.path);
-      rethrow;
+  /// Lets the user pick up to [Limits.picturesAtOnce]. Nothing in it when they back out. Hand each picture
+  /// to [discard] when done with it.
+  ///
+  /// Not every Android version's picker keeps to the limit, so more can come back than asked for.
+  Future<PickedPictures> pick() async {
+    final chosen = await _picker.pickMultiImage(limit: Limits.picturesAtOnce, requestFullMetadata: false);
+    final pictures = <PickedPicture>[], problems = <ImageProblem>[];
+    for (final (i, x) in chosen.indexed) {
+      if (i < Limits.picturesAtOnce) {
+        try {
+          pictures.add(await look(File(x.path)));
+          continue;
+        } catch (e, st) {
+          problems.add(_problem(e, st));
+        }
+      }
+      await _leftovers.removePicked(x.path);
     }
+    return PickedPictures(pictures, problems: problems, over: max(0, chosen.length - Limits.picturesAtOnce));
+  }
+
+  static ImageProblem _problem(Object e, StackTrace st) {
+    if (e is ImageProblem) return e;
+    AppLog.error('image.add_failed', e, st);
+    return ImageProblem.unknown;
   }
 
   /// The full-size original, EXIF included, whether it was stored or not.
@@ -132,6 +174,26 @@ class ImageService {
     // Never enlarge a picture that is already smaller.
     if (h > height) return (width: width, height: height);
     return (width: w.round().clamp(1, width), height: h.round().clamp(1, height));
+  }
+
+  /// Stores [pictures] one after the other (several large photos at once would take too much memory) and
+  /// returns what to put in the note, in the same order. One that fails doesn't stop the others. With
+  /// [full], those that can keep their original do. [onDone] hears how many are finished.
+  Future<({List<({String type, String data})> added, List<ImageProblem> problems})> addAll(
+      List<PickedPicture> pictures, ui.Size screen,
+      {bool full = false, void Function(int done)? onDone}) async {
+    final added = <({String type, String data})>[], problems = <ImageProblem>[];
+    for (final (i, p) in pictures.indexed) {
+      try {
+        added.add(p.moving
+            ? (type: NoteBody.animationType, data: (await addAnimation(p, screen)).encode())
+            : (type: NoteBody.imageType, data: (await add(p, screen, full: full && p.canKeepOriginal)).encode()));
+      } catch (e, st) {
+        problems.add(_problem(e, st));
+      }
+      onDone?.call(i + 1);
+    }
+    return (added: added, problems: problems);
   }
 
   /// Stores [p] shrunk, with the original next to it when [full]. [screen] is the screen size in physical
