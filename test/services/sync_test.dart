@@ -643,6 +643,22 @@ void main() {
       expect(await a.content(image), 'content of ${image.name}');
     });
 
+    test('looked at again while Android empties the cache folder: the download still arrives', () async {
+      await a.put(image);
+      await a.write('圖', bodyOf([embed(image)]));
+      await both(media: true);
+      await b.sync.resolve(image);
+      await b.store.dropCached(image);
+      // Emptied when the cloud is about to send it, folders and all.
+      cloud.beforeDownload = (_) async {
+        if (b.store.cacheDir.existsSync()) b.store.cacheDir.deleteSync(recursive: true);
+      };
+      final shown = await b.sync.resolve(image);
+      expect(shown?.path, b.store.cachedFile(image).path);
+      expect(shown?.existsSync(), isTrue);
+      expect(b.files, {'cache/images/${image.name}'}, reason: 'nothing of the download stays in the work folder');
+    });
+
     test('nobody looked at it for long, or it was imported: gone at once', () async {
       await a.put(png);
       await a.store.markUnseen(png);

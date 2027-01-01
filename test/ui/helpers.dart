@@ -160,6 +160,10 @@ Future<void> meanwhile(WidgetTester tester, Future<void> Function() work) async 
 /// import: a spinner shows while it runs.
 Future<void> agreeToPlain(WidgetTester tester) async {
   final dialog = find.byType(AlertDialog);
+  // The picker's copy is moved and looked into first, which takes more turns than one tap gets.
+  for (var i = 0; i < 10 && dialog.evaluate().isEmpty; i++) {
+    await settle(tester);
+  }
   expect(find.descendant(of: dialog, matching: find.text(plainImportWarning)), findsOneWidget);
   await tester.enterText(find.descendant(of: dialog, matching: find.byType(TextField)), '匯入');
   await tester.pump();
@@ -263,7 +267,7 @@ class CountingHousekeeping extends Housekeeping {
   Future<void> onReturn() async => returns++;
 }
 
-/// The phone's folders in tests: only the cache folder, at [cache].
+/// The phone's folders in tests: the cache folder at [cache], and the app's own in [dir].
 class CacheFolder extends PathProviderPlatform {
   CacheFolder(this.cache);
 
@@ -271,6 +275,9 @@ class CacheFolder extends PathProviderPlatform {
 
   @override
   Future<String?> getTemporaryPath() async => cache;
+
+  @override
+  Future<String?> getApplicationSupportPath() async => '${dir.path}/support';
 }
 
 /// The system file picker: hands over the file at [next], or nothing.

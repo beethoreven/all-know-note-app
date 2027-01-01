@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'state/providers.dart';
 import 'ui/gate.dart';
 import 'ui/theme.dart';
+import 'ui/widgets/toast.dart';
 
 class AllKnowNoteApp extends ConsumerWidget {
   const AllKnowNoteApp({super.key});
@@ -27,6 +28,8 @@ class AllKnowNoteApp extends ConsumerWidget {
         ...GlobalMaterialLocalizations.delegates,
         FlutterQuillLocalizations.delegate,
       ],
+      // Around the Navigator: messages show above every page, dialog and sheet.
+      builder: (_, child) => ToastHost(child: child!),
       home: const AppGate(),
     );
   }

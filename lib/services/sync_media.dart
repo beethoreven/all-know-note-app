@@ -574,10 +574,13 @@ extension SyncMedia on SyncEngine {
   Future<void> _transfer(CloudStore cloud, String fileId, String? expected, File target, Duration? limit,
       void Function(int received, int? total)? onProgress) async {
     await target.parent.create(recursive: true);
+    // Never in the cache folder, which Android may empty in the middle of it (Store.partOf).
+    //
     // A temporary file of its own per attempt: on timeout the download is abandoned but keeps
     // writing, and with a shared name it would write into the next attempt's file — after that
     // one was renamed, into the target itself.
-    final tmp = File('${target.path}.${Store.newId()}.part');
+    final tmp = store.partOf(target);
+    await tmp.parent.create(recursive: true);
     final generation = _generation;
     final transfer = cloud.downloadToFile(fileId, tmp, onProgress: onProgress);
     try {
@@ -587,7 +590,7 @@ extension SyncMedia on SyncEngine {
       }
       // Signed out meanwhile, and this phone's data deleted or being deleted: the file was the account's.
       if (generation != _generation || _stopping) throw const NotSignedIn();
-      await tmp.rename(target.path);
+      await moveFile(tmp, target);
     } catch (_) {
       await deleteIfThere(tmp);
       // Given up on, the transfer still goes on, and when the cloud hadn't answered yet it only now

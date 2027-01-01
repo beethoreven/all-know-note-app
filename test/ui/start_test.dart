@@ -453,8 +453,10 @@ void main() {
         cache.deleteSync(recursive: true);
       });
       List<String> left() => [
-            for (final f in cache.listSync(recursive: true))
-              if (f is File) p.basename(f.path)
+            for (final folder in [cache, Directory('${dir.path}/support')])
+              if (folder.existsSync())
+                for (final f in folder.listSync(recursive: true))
+                  if (f is File) p.basename(f.path)
           ];
       // It breaks off at the very end, when the whole file is there.
       var there = const <String>[];

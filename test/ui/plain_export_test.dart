@@ -42,7 +42,12 @@ void main() {
     });
   });
 
-  List<String> filesIn(Directory d) => [for (final f in d.listSync(recursive: true)) if (f is File) p.basename(f.path)];
+  /// What is left of the work: in the cache folder, and in the app's own work folder.
+  List<String> workFiles() => [
+        for (final d in [cache, Directory('${dir.path}/support/work')])
+          if (d.existsSync())
+            for (final f in d.listSync(recursive: true)) if (f is File) p.basename(f.path),
+      ];
 
   ExportService exports(WidgetTester tester) =>
       ProviderScope.containerOf(tester.element(find.byType(AllKnowNoteApp)), listen: false).read(exportServiceProvider);
@@ -159,7 +164,7 @@ void main() {
       expect(saved.readAsBytesSync().sublist(0, 4), [0x50, 0x4B, 0x03, 0x04]);
       final data = jsonDecode(utf8.decode(ZipDecoder().decodeBytes(saved.readAsBytesSync()).findFile('data.json')!.content));
       expect([for (final n in (data['notes'] as List).cast<Map>()) n['title']], ['一則']);
-      expect(filesIn(cache), isEmpty, reason: 'the readable zip doesn\'t stay');
+      expect(workFiles(), isEmpty, reason: 'the readable zip doesn\'t stay');
       await tap(tester, '好');
     });
 
@@ -190,7 +195,7 @@ void main() {
       await tap(tester, inChoice('取消'));
       expect(picker.suggested, isNull);
       expect(exports(tester).step.value, isNull);
-      expect(filesIn(cache), isEmpty);
+      expect(workFiles(), isEmpty);
     });
 
     appTest('the user closing the "save as": it says nothing was saved, and the zip is gone', (tester) async {
@@ -200,7 +205,7 @@ void main() {
       await until(tester, () => exports(tester).step.value == null && find.text('沒有存檔').evaluate().isNotEmpty);
       expect(find.text('匯出完成'), findsNothing);
       expect(picker.suggested, isNotNull, reason: 'the "save as" was opened');
-      expect(filesIn(cache), isEmpty);
+      expect(workFiles(), isEmpty);
     });
   });
 
@@ -288,7 +293,7 @@ void main() {
       expect(find.textContaining('・mine.akn：需要先登入'), findsOneWidget);
       await tap(tester, '好');
       expect({for (final n in await notesIn(tester, store)) n.title}, {'一', '二'});
-      expect(filesIn(cache), isEmpty);
+      expect(workFiles(), isEmpty);
     });
 
     appTest('the first-launch page goes the same way: the warning, and no sign-in', (tester) async {

@@ -12,6 +12,18 @@ extension StoreMedia on Store {
 
   File cachedFile(MediaFile f) => File('${cacheDir.path}/${f.kind.folder}/${f.name}');
 
+  /// Where a download to [target] is written until it is whole, a new name each time. One for the cache
+  /// folder is made in the work folder: when storage runs low, Android empties the cache every minute or so,
+  /// and a long download would never end.
+  File partOf(File target) {
+    final name = '${Store.newId()}.part';
+    return p.isWithin(cacheDir.path, target.path)
+        ? File('${_downloads.path}/$name')
+        : File('${target.path}.$name');
+  }
+
+  Directory get _downloads => Directory('${filesDir.path}/work/download');
+
   // ── The table ──────────────────────────────────────────────
 
   Future<void> addMedia(MediaFile f) => db.into(db.media).insertOnConflictUpdate(MediaCompanion.insert(
@@ -179,10 +191,15 @@ extension StoreMedia on Store {
     return true;
   }
 
-  /// Deletes what downloads left in the cache folder that the app was closed during.
+  /// Deletes what downloads for the cache folder left that the app was closed during (up to 2.0.0 in that
+  /// folder itself).
   Future<void> dropAbandonedDownloads() async {
     final abandoned = DateTime.now().subtract(Timing.partAbandoned);
-    for (final file in await _filesIn(cacheDir)) {
+    final files = [
+      ...await _filesIn(cacheDir),
+      if (await _downloads.exists()) ...(await _downloads.list().toList()).whereType<File>(),
+    ];
+    for (final file in files) {
       if (!file.path.endsWith('.part')) continue;
       try {
         if ((await file.lastModified()).isBefore(abandoned)) await file.delete();

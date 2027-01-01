@@ -418,11 +418,9 @@ Future<bool> signOutFlow(BuildContext context, WidgetRef ref, {bool afterRevoke 
   if (!go || !context.mounted) return false;
   // Kept now: the main screen (and the widget [ref] belongs to) gives way to the first-launch page as the
   // data goes.
-  final messenger = ScaffoldMessenger.maybeOf(context);
+  final show = toaster(context);
   final wipe = ref.read(accountWipeProvider), shell = ref.read(shellProvider.notifier);
-  void say(String text) => messenger
-    ?..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 5)));
+  void say(String text) => show(text, duration: const Duration(seconds: 5));
   try {
     await _whileShowing(
         context, '正在登出並刪除手機上的資料', () => wipe.signOutAndWipe(shown: shown));
@@ -537,7 +535,7 @@ Future<void> signOutEverywhere(BuildContext context, WidgetRef ref) async {
       confirm: '登出所有裝置');
   if (!ok || !context.mounted) return;
   final auth = ref.read(authServiceProvider);
-  final messenger = ScaffoldMessenger.maybeOf(context);
+  final show = toaster(context);
   try {
     await ref.read(apiClientProvider).revokeAllSessions();
   } on ApiError catch (e) {
@@ -550,8 +548,5 @@ Future<void> signOutEverywhere(BuildContext context, WidgetRef ref) async {
   if (context.mounted && await signOutFlow(context, ref, afterRevoke: true)) return;
   if (auth.user == null) return;
   await auth.signOut();
-  messenger
-    ?..hideCurrentSnackBar()
-    ..showSnackBar(const SnackBar(
-        content: Text('其他裝置都已登出。這支手機也已登出，手機上的資料沒有刪除。'), duration: Duration(seconds: 6)));
+  show('其他裝置都已登出。這支手機也已登出，手機上的資料沒有刪除。', duration: const Duration(seconds: 6));
 }

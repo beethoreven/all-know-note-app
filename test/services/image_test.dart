@@ -44,7 +44,7 @@ void main() {
     ..writeAsBytesSync(bytes);
 
   ImageService serviceFor(File copy) =>
-      ImageService(store, picker: FakePicker([copy.path]), leftovers: CacheLeftovers(() async => cache));
+      ImageService(store, picker: FakePicker([copy.path]), leftovers: CacheLeftovers(() async => cache, () async => Directory('${dir.path}/support')));
 
   List<String> stored() {
     final d = Directory('${dir.path}/files');
@@ -128,7 +128,7 @@ void main() {
 
   test('several at once: in the order chosen, one that fails doesn\'t stop the others, no copy stays', () async {
     final picker = FakePicker(copies([await pngOf(40, 30), 'not a picture'.codeUnits, gif(3), await pngOf(20, 30)]));
-    final images = ImageService(store, picker: picker, leftovers: CacheLeftovers(() async => cache));
+    final images = ImageService(store, picker: picker, leftovers: CacheLeftovers(() async => cache, () async => Directory('${dir.path}/support')));
     final picked = await images.pick();
     expect((picker.limit, picked.pictures.length, picked.over), (10, 4, 0));
     final done = <int>[];
@@ -147,10 +147,24 @@ void main() {
   test('a picker that hands over more than ten: the first ten are taken, and the user is told', () async {
     final png = await pngOf(4, 3);
     final paths = copies([for (var i = 0; i < 12; i++) png]);
-    final picked = await ImageService(store, picker: FakePicker(paths), leftovers: CacheLeftovers(() async => cache)).pick();
-    expect([for (final p in picked.pictures) p.file.path], paths.take(10));
-    expect(cache.listSync(), hasLength(10), reason: 'the copies of the other two are gone');
+    final picked = await ImageService(store, picker: FakePicker(paths), leftovers: CacheLeftovers(() async => cache, () async => Directory('${dir.path}/support'))).pick();
+    expect(picked.pictures, hasLength(10));
+    expect(cache.listSync(), isEmpty, reason: 'ten are out of the cache folder, the copies of the other two are gone');
+    expect(Directory('${dir.path}/support').listSync(recursive: true).whereType<File>(), hasLength(10));
     expect(ImageProblem.summary(added: 10, problems: const [], over: picked.over), '一次最多加入 10 張，多選的 2 張沒有加入');
+  });
+
+  test('Android emptying the cache after the pick takes nothing away; no copy stays once done', () async {
+    final bytes = await pngOf(40, 30);
+    final images = serviceFor(pickedCopy(bytes));
+    final picked = await images.pick();
+    cache.deleteSync(recursive: true);
+    final result = await images.addAll(picked.pictures, screen, full: true);
+    expect((result.added.length, result.problems.length), (1, 0));
+    final original = ImageRef.tryParse(result.added.single.data)!.original!;
+    expect(File('${dir.path}/files/originals/${original.id}.png').readAsBytesSync(), bytes);
+    await images.discard(picked.pictures.single);
+    expect(Directory('${dir.path}/support').listSync(recursive: true).whereType<File>(), isEmpty);
   });
 
   test('file types are told by content', () {

@@ -45,7 +45,7 @@ void main() {
         ]))!;
     final store = await pumpApp(tester, overrides: [
       imageServiceProvider.overrideWith((ref) => ImageService(ref.watch(storeProvider),
-          picker: FakePicker(paths), leftovers: CacheLeftovers(() async => cache))),
+          picker: FakePicker(paths), leftovers: CacheLeftovers(() async => cache, () async => Directory('${dir.path}/support')))),
     ]);
     await tap(tester, find.byTooltip('新增筆記'));
     final body = tester.widget<QuillEditor>(find.byType(QuillEditor)).controller;

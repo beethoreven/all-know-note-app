@@ -6,12 +6,10 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 
 import '../../core/files.dart';
 import '../../core/log.dart';
 import '../../core/time.dart';
-import '../../data/store.dart';
 import '../../domain/note.dart';
 import '../../services/auth_service.dart';
 import '../../services/cache_leftovers.dart';
@@ -22,13 +20,7 @@ import '../shell.dart';
 import '../widgets/common.dart';
 import '../widgets/type_to_confirm.dart';
 
-/// A fresh scratch folder for this run. Only one run at a time (ExportService.begin), so whatever
-/// an earlier run left behind (the app closed mid-way) can go.
-Future<Directory> _tmp() async {
-  final parent = Directory('${(await getTemporaryDirectory()).path}/${CacheLeftovers.transferFolder}');
-  if (await parent.exists()) await parent.delete(recursive: true);
-  return Directory('${parent.path}/${Store.newId()}');
-}
+const _leftovers = CacheLeftovers();
 
 /// The decrypted import (zip, images, videos) and the export's plain zip don't stay on the phone.
 Future<void> _removeTmp(Directory? dir) async {
@@ -75,17 +67,26 @@ const _plainImportWord = '匯入';
 /// refused there is left out and named at the end like a file that can't be imported.
 Future<void> importFlow(BuildContext context, WidgetRef ref) async {
   final picked = await FilePicker.pickFiles(type: FileType.any);
-  final paths = [for (final f in picked) if (f.path != null) f.path!];
-  if (paths.isEmpty) return;
-  const leftovers = CacheLeftovers();
+  final copies = [for (final f in picked) if (f.path != null) f.path!];
+  if (copies.isEmpty) return;
+  final paths = <String>[];
   try {
-    if (context.mounted) await _askAndImport(context, ref, paths, leftovers);
+    // Out of the cache folder before anything is asked: the questions can stay open for long.
+    for (final copy in copies) {
+      try {
+        paths.add((await _leftovers.take(copy)).path);
+      } on FileSystemException catch (e) {
+        AppLog.warn('import.not_taken', {'type': e.runtimeType.toString()});
+        paths.add(copy); // Read from where it is, which says what is wrong when it is gone.
+      }
+    }
+    if (context.mounted) await _askAndImport(context, ref, paths, _leftovers);
   } finally {
-    // What was picked are the picker's copies in the cache folder (cache_leftovers.dart), and a
+    // What was picked are the picker's copies (cache_leftovers.dart), and a
     // transfer package isn't encrypted: they go however the import ended, the ones it never got to
     // or that were refused before it began included. The user's own files stay.
-    for (final path in paths) {
-      await leftovers.removePicked(path);
+    for (final path in {...copies, ...paths}) {
+      await _leftovers.removePicked(path);
     }
   }
 }
@@ -144,17 +145,15 @@ Future<void> _importPicked(BuildContext context, WidgetRef ref,
   // either way), and after that `ref` can no longer be read. Without these the images and videos would
   // never be synced, and nobody would hear which files were left out.
   final sync = ref.read(syncEngineProvider);
-  final messenger = ScaffoldMessenger.maybeOf(context);
-  void say(String text) => messenger
-    ?..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 8)));
+  final show = toaster(context);
+  void say(String text) => show(text, duration: const Duration(seconds: 8));
   try {
     final result = ImportResult(skipped: refused) +
         (!runs
             ? const ImportResult()
             : await service.importAll(
                 files,
-                scratch: _tmp,
+                scratch: leftovers.transferScratch,
                 reason: _message,
                 plainApproved: plainApproved,
                 onFile: (i) =>
@@ -294,16 +293,14 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
     if (!_begin(context, service, '正在匯出，請勿關閉 App')) return;
     // Kept from the start: the export goes on when this page is left, and how it ended must be told then
     // too. A file that lacks something, or none at all, would otherwise pass for a complete one.
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    void say(String text) => messenger
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 8)));
+    final show = toaster(context);
+    void say(String text) => show(text, duration: const Duration(seconds: 8));
     Directory? tmp;
     try {
       final String name;
       final int missing;
       try {
-        tmp = await _tmp();
+        tmp = await _leftovers.transferScratch();
         (:name, :missing) = await service.export(tmp, notebookId: book?.id, notebookName: book?.name);
       } finally {
         // Before the result is shown: that stays until somebody looks, and until then the phone would be kept
@@ -390,15 +387,13 @@ class _ImportExportPageState extends ConsumerState<ImportExportPage> {
     }
     final service = ref.read(exportServiceProvider);
     if (!_begin(context, service, '正在匯出，請勿關閉 App')) return;
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    void say(String text) => messenger
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 8)));
+    final show = toaster(context);
+    void say(String text) => show(text, duration: const Duration(seconds: 8));
     Directory? tmp;
     try {
       final ({String name, int missing, bool saved}) out;
       try {
-        tmp = await _tmp();
+        tmp = await _leftovers.transferScratch();
         out = await service.exportPlain(tmp,
             notebookId: book?.id,
             notebookName: book?.name,

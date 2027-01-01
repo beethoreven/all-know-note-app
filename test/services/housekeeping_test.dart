@@ -33,7 +33,7 @@ void main() {
 
   Housekeeping create({Duration? interval, DateTime Function() now = DateTime.now}) {
     Directory('${dir.path}/no_backup').createSync();
-    final leftovers = CacheLeftovers(() async => Directory('${dir.path}/cache'));
+    final leftovers = CacheLeftovers(() async => Directory('${dir.path}/cache'), () async => Directory('${dir.path}/files'));
     final fonts = FontManager(Directory('${dir.path}/files/fonts'));
     final diagnostics = Diagnostics(store)..noBackupDir = '${dir.path}/no_backup';
     return interval == null

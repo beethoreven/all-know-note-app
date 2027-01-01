@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:drift/drift.dart';
+import 'package:path/path.dart' as p;
 
 import '../core/constants.dart';
 import '../core/files.dart';
@@ -669,6 +670,7 @@ class Store {
         if (await folder.exists()) await folder.delete(recursive: true);
       }
     }
+    if (await _downloads.exists()) await _downloads.delete(recursive: true);
     final versions = Directory('${filesDir.path}/cloud_versions');
     if (await versions.exists()) await versions.delete(recursive: true);
     for (final f in [_serverClockFile, File('${_serverClockFile.path}.tmp')]) {

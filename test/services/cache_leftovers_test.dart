@@ -5,7 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
 void main() {
-  late Directory dir, cache;
+  late Directory dir, cache, support;
   late CacheLeftovers leftovers;
   // Folder names the way the pickers make them (java.util.UUID).
   const uuid = '3f2b8c1e-9a4d-4c7b-8e21-0d5f6a7b8c9d', uuid2 = '0a1b2c3d-4e5f-4a6b-9c8d-7e6f5a4b3c2d';
@@ -13,7 +13,8 @@ void main() {
   setUp(() {
     dir = Directory.systemTemp.createTempSync('akn_leftovers_');
     cache = Directory(p.join(dir.path, 'cache'))..createSync();
-    leftovers = CacheLeftovers(() async => cache);
+    support = Directory(p.join(dir.path, 'files'))..createSync();
+    leftovers = CacheLeftovers(() async => cache, () async => support);
   });
 
   tearDown(() => dir.deleteSync(recursive: true));
@@ -64,7 +65,7 @@ void main() {
       // /data/data, and file_picker reports its copy by the resolved path.
       final link = Link(p.join(dir.path, 'user0'))..createSync(cache.path);
       final resolved = put('file_picker/$uuid/transfer.zip');
-      await CacheLeftovers(() async => Directory(link.path)).removePicked(resolved.path);
+      await CacheLeftovers(() async => Directory(link.path), () async => support).removePicked(resolved.path);
       expect(resolved.existsSync(), isFalse);
 
       final throughLink = File(p.join(link.path, uuid2, 'IMG_0001.jpg'))..createSync(recursive: true);
@@ -75,20 +76,57 @@ void main() {
     test('nothing to remove, or no cache folder to compare with, is not an error', () async {
       await leftovers.removePicked(p.join(cache.path, uuid, 'gone.jpg'));
       final copy = put('$uuid/IMG_0001.jpg');
-      await CacheLeftovers(() async => Directory(p.join(dir.path, 'missing'))).removePicked(copy.path);
-      await CacheLeftovers(() async => throw StateError('no cache folder')).removePicked(copy.path);
+      await CacheLeftovers(() async => Directory(p.join(dir.path, 'missing')), () async => support).removePicked(copy.path);
+      await CacheLeftovers(() async => throw StateError('no cache folder'), () async => support).removePicked(copy.path);
       expect(copy.existsSync(), isTrue, reason: 'not known to be inside the cache folder, so left alone');
     });
   });
 
+  group('take', () {
+    test('the copy is out of the cache folder, under its own name, and emptying the cache doesn\'t touch it', () async {
+      final copy = put('file_picker/$uuid/transfer.akn');
+      final taken = await leftovers.take(copy.path);
+      expect(cache.listSync(), isEmpty);
+      cache.deleteSync(recursive: true);
+      expect(p.basename(taken.path), 'transfer.akn');
+      expect(taken.readAsBytesSync(), [1, 2, 3]);
+      await leftovers.removePicked(taken.path);
+      expect(support.listSync(recursive: true).whereType<File>(), isEmpty);
+    });
+
+    test('two of the same name don\'t replace each other', () async {
+      final a = await leftovers.take(put('$uuid/IMG.jpg').path), b = await leftovers.take(put('$uuid2/IMG.jpg').path);
+      expect((a.existsSync(), b.existsSync(), a.path == b.path), (true, true, false));
+    });
+
+    test('the user\'s own file is used where it is', () async {
+      final own = put('Download/transfer.zip', under: dir);
+      expect((await leftovers.take(own.path)).path, own.path);
+    });
+
+    test('a copy that is gone already throws', () async {
+      await expectLater(leftovers.take(p.join(cache.path, uuid, 'gone.jpg')), throwsA(isA<FileSystemException>()));
+    });
+  });
+
   group('sweep', () {
+    test('what an earlier run left in the work folder goes at a start, and by age at any other time', () async {
+      await leftovers.take(put('$uuid/IMG.jpg').path);
+      final scratch = await leftovers.transferScratch();
+      put('export.zip', under: scratch);
+      await leftovers.sweep(olderThan: const Duration(days: 7));
+      expect(support.listSync(recursive: true).whereType<File>(), hasLength(2));
+      await leftovers.sweep();
+      expect(support.listSync(recursive: true).whereType<File>(), isEmpty);
+    });
+
     test('what earlier runs left goes: the pickers\' copies, a save cut off and the transfer scratch folder; the rest stays',
         () async {
       put('file_picker/$uuid/old.akn');
       put('$uuid/IMG_0001.jpg');
       put('${uuid2.toUpperCase()}/IMG_0002.heic');
-      put('${CacheLeftovers.transferFolder}/run1/import.zip');
-      put('${CacheLeftovers.transferFolder}/run1/images/i1.jpg');
+      put('akn_transfer/run1/import.zip');
+      put('akn_transfer/run1/images/i1.jpg');
       put('file_picker_save/save123.tmp'); // an unencrypted export saved over a file, cut off
       // Downloads of cloud-only pictures and videos (Store.cachedMediaFile), and anything else.
       put('images/cloud.jpg');
@@ -105,8 +143,8 @@ void main() {
     });
 
     test('no cache folder, or no way to find it, is not an error', () async {
-      await CacheLeftovers(() async => Directory(p.join(dir.path, 'missing'))).sweep();
-      await CacheLeftovers(() async => throw StateError('no cache folder')).sweep();
+      await CacheLeftovers(() async => Directory(p.join(dir.path, 'missing')), () async => support).sweep();
+      await CacheLeftovers(() async => throw StateError('no cache folder'), () async => support).sweep();
     });
   });
 }

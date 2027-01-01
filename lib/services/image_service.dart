@@ -93,17 +93,27 @@ class ImageService {
   /// Not every Android version's picker keeps to the limit, so more can come back than asked for.
   Future<PickedPictures> pick() async {
     final chosen = await _picker.pickMultiImage(limit: Limits.picturesAtOnce, requestFullMetadata: false);
-    final pictures = <PickedPicture>[], problems = <ImageProblem>[];
+    final pictures = <PickedPicture>[], problems = <ImageProblem>[], files = <File>[];
+    // All of them out of the cache folder before anything else: Android may empty it at any moment, and the
+    // user can take their time over the question that follows.
     for (final (i, x) in chosen.indexed) {
       if (i < Limits.picturesAtOnce) {
         try {
-          pictures.add(await look(File(x.path)));
+          files.add(await _leftovers.take(x.path));
           continue;
         } catch (e, st) {
           problems.add(_problem(e, st));
         }
       }
       await _leftovers.removePicked(x.path);
+    }
+    for (final file in files) {
+      try {
+        pictures.add(await look(file));
+      } catch (e, st) {
+        problems.add(_problem(e, st));
+        await _leftovers.removePicked(file.path);
+      }
     }
     return PickedPictures(pictures, problems: problems, over: max(0, chosen.length - Limits.picturesAtOnce));
   }

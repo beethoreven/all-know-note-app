@@ -52,10 +52,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     }
     final sync = ref.read(syncEngineProvider);
     // Kept from the start: the message must be replaced even when this page was left meanwhile.
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    void say(String text, Duration duration) => messenger
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text), duration: duration));
+    final show = toaster(context);
+    void say(String text, Duration duration) => show(text, duration: duration);
     setState(() => _busy = true);
     if (working != null) say(working, const Duration(hours: 1));
     final awake = ref.read(screenAwakeProvider);

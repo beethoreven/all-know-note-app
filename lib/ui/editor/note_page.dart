@@ -426,10 +426,10 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
   }
 
   Future<void> _delete() async {
-    final messenger = ScaffoldMessenger.of(context);
+    final show = toaster(context);
     if (!await trashNotes(context, ref, [_saved!.id]) || !mounted) return;
     Navigator.pop(context);
-    messenger.showSnackBar(const SnackBar(content: Text('筆記已放進垃圾桶')));
+    show('筆記已放進垃圾桶');
   }
 
   Future<void> _restore() async {
@@ -694,7 +694,6 @@ class _NotePageState extends ConsumerState<NotePage> with WidgetsBindingObserver
                   Expanded(child: BodyEditor(controller: body, media: _media, focusNode: _focus, scroll: _scroll)),
                 ]),
         ),
-        // In the bottom bar slot (not the body) so toasts float above the buttons instead of covering them.
         bottomNavigationBar: _loading || body == null ? null : SafeArea(top: false, child: _buttons(context)),
       ),
     );
